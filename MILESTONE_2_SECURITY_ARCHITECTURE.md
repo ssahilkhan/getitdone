@@ -56,8 +56,7 @@ Web Crypto API only. No custom crypto. Standard algorithms: AES-GCM, PBKDF2, HKD
 ```
 Master Password (user-provided)
        │
-       │──► PBKDF2 (salt = SHA256(userId + "getitdone-salt"), 
-       │       iterations = 100,000, dkLen = 256)
+       │──► PBKDF2 (salt = randomly generated, 16-byte value, unique per device installation)
        ▼
 ┌────────────────────────────────────────────────────────────┐
 │  Master Derived Key (MDK) - 256-bit                       │
@@ -94,14 +93,32 @@ Master Password (user-provided)
 
 ### Key Derivation Details
 ```
-masterPassword + userId → 
-  salt = SHA256("getitdone:" + userId)
-  MDK = PBKDF2(masterPassword, salt, 100000, 32)  /* 256-bit */
+masterPassword →
+  salt = randomly generated, 16-byte value, unique per device installation
+  salt stored alongside key metadata (never derived from userId)
+  iterations = PBKDF2 work factor selected via browser performance testing
+    • target: < 100ms unlock time on typical devices
+    • typical range: 30,000 – 200,000 iterations (configurable, can increase over time)
+  MDK = PBKDF2(masterPassword, salt, iterations, 32)  /* 256-bit */
   
+Key metadata record (stored in userPreferences ObjectStore):
+  { salt, iterations, version, lastUpdated }
+  
+Nonce generation (AES-GCM, 96-bit):
+ • Uniqueness guaranteed by counter — not dependent on random collision resistance
+ • Counter stored in userPreferences ObjectStore, incremented after each encryption operation under the current MDK
+ • Nonce construction: [7 bytes of zero-padding] [4 bytes counter in big-endian]  (96 bits total)
+   • The 4-byte counter ensures strict monotonic uniqueness per MDK key lifetime
+   • Zero-padding upper bits are permissible per RFC 5116 for 96-bit nonce AEAD schemes
+ • Counter resets when master password changes (new MDK generated)
+   • Old encrypted data remains decryptable with old MDK + old counter values (stored in note metadata)
+   • New encryptions under new MDK start at counter=1
+
 Per-note:
   DEK = random(32 bytes)  /* 256-bit */
-  wDEK = AES_GCM_encrypt(MDK, DEK, nonce=random(12 bytes))
-  encryptedContent = AES_GCM_encrypt(DEK, plaintext, nonce=random(12 bytes))
+  nonce = construct_nonce(counter)  /* 96-bit, as defined above */
+  wDEK = AES_GCM_encrypt(MDK, DEK, nonce=nonce)
+  encryptedContent = AES_GCM_encrypt(DEK, plaintext, nonce=nonce)
 ```
 
 ### Never Stored Server-Side Table
@@ -119,116 +136,147 @@ Per-note:
 
 ## 3. Database Schema Proposal (RESOLVED) — with RLS Policies
 
-### Supabase Tables (all with RLS: `user_id = auth.uid()`)
+### Supabase Tables (access controlled via Row-Level Security)
+
+#### RLS Policy Framework
+All user-owned tables implement two types of policies:
+
+1. **USING policy** — determines which rows a user can read/select
+2. **WITH CHECK policy** — determines which rows a user can insert/update
+
+Both policies use the same ownership check: the authenticated user's ID must match the `user_id` column on the row. The authenticated user ID is obtained from `supabase.auth.uid()`.
+
+> **Note:** `profiles.id` is the primary key managed by Supabase Auth and corresponds to `auth.uid()`. All other tables use `user_id` as a foreign-reference column that should equal the auth user ID. Policies consistently check `user_id = auth.uid()` — not `profiles.id` directly — to avoid inconsistencies when onboarding flows create profiles entries.
 
 #### `profiles` (managed by Supabase Auth)
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | Matches Auth user ID | `user_id = auth.uid()` |
-| email | text | User email | `user_id = auth.uid()` |
-| full_name | text | Optional | `user_id = auth.uid()` |
-| created_at | timestamp | Auto-generated | `user_id = auth.uid()` |
-| onboarding_complete | boolean | Default: false | `user_id = auth.uid()` |
-
-**WITH CHECK policy for profiles:**
 ```sql
-ALTER TABLE profiles ADD CONSTRAINT "Users can insert their own profile" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own profile
+CREATE POLICY "Users can view their own profile" ON profiles
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own profile (onboarding)
+CREATE POLICY "Users can insert their own profile" ON profiles
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `notes`
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | | `user_id = auth.uid()` |
-| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` |
-| title | text (optional) | Note title | `user_id = auth.uid()` |
-| content_encrypted | text | Encrypted note content (base64) | `user_id = auth.uid()` |
-| content_iv | text (96-bit base64) | AES-GCM nonce | `user_id = auth.uid()` |
-| content_tag | text (128-bit base64) | Auth tag | `user_id = auth.uid()` |
-| content_version | integer | Version vector, starts at 1 | `user_id = auth.uid()` |
-| content_hash | text (SHA-256 base64) | Hash of ciphertext for integrity | `user_id = auth.uid()` |
-| type | text | "note" \| "link" \| "document" | `user_id = auth.uid()` |
-| tags | text[] | Default: [] | `user_id = auth.uid()` |
-| project_id | uuid (FK → projects.id, nullable) | | `user_id = auth.uid()` |
-| is_favorite | boolean | Default: false | `user_id = auth.uid()` |
-| archived | boolean | Default: false | `user_id = auth.uid()` |
-| created_at | timestamp | | `user_id = auth.uid()` |
-| updated_at | timestamp | | `user_id = auth.uid()` |
+| Column | Type | Description | RLS Policy | Encryption Status |
+|--------|------|-------------|------------|-------------------|
+| id | uuid (PK) | | `user_id = auth.uid()` | — (primary key) |
+| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` | — (foreign key) |
+| title | text (optional) | Note title | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| content_encrypted | text | Encrypted note content (base64) | `user_id = auth.uid()` | **encrypted** — AES-GCM, always confidential |
+| content_iv | text (96-bit base64) | AES-GCM nonce | `user_id = auth.uid()` | — (nonce per AES-GCM spec) |
+| content_tag | text (128-bit base64) | Auth tag | `user_id = auth.uid()` | — (AES-GCM auth tag) |
+| content_version | integer | Version vector, starts at 1 | `user_id = auth.uid()` | — (revision metadata; visible for sync) |
+| content_hash | text (SHA-256 base64) | Hash of ciphertext for integrity | `user_id = auth.uid()` | — (integrity check; visible for verification) |
+| type | text | "note" \| "link" \| "document" | `user_id = auth.uid()` | **encrypted** — client-side after unlock |
+| tags | text[] | Default: [] | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| project_id | uuid (FK → projects.id, nullable) | | `user_id = auth.uid()` | — (foreign key reference) |
+| is_favorite | boolean | Default: false | `user_id = auth.uid()` | — (operational flag; visible for UI) |
+| archived | boolean | Default: false | `user_id = auth.uid()` | — (operational flag; visible for UI) |
+| created_at | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sorting/history) |
+| updated_at | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sorting/history) |
 
-**WITH CHECK policy for notes:**
+**USING and WITH CHECK policies for notes:**
 ```sql
-ALTER TABLE notes ADD CONSTRAINT "Users can only insert their own notes" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own notes
+CREATE POLICY "Users can view their own notes" ON notes
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own notes (creation)
+CREATE POLICY "Users can insert their own notes" ON notes
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `projects`
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | | `user_id = auth.uid()` |
-| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` |
-| name | text | | `user_id = auth.uid()` |
-| color | text | Default: "#3B82F6" | `user_id = auth.uid()` |
-| icon | text | Default: "folder" | `user_id = auth.uid()` |
-| created_at | timestamp | | `user_id = auth.uid()` |
+| Column | Type | Description | RLS Policy | Encryption Status |
+|--------|------|-------------|------------|-------------------|
+| id | uuid (PK) | | `user_id = auth.uid()` | — (primary key) |
+| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` | — (foreign key) |
+| name | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| color | text | Default: "#3B82F6" | `user_id = auth.uid()` | — (operational; visible for UI, non-sensitive) |
+| icon | text | Default: "folder" | `user_id = auth.uid()` | — (operational; visible for UI) |
+| created_at | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sorting/history) |
 
-**WITH CHECK policy for projects:**
+**USING and WITH CHECK policies for projects:**
 ```sql
-ALTER TABLE projects ADD CONSTRAINT "Users can only insert their own projects" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own projects
+CREATE POLICY "Users can view their own projects" ON projects
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own projects (creation)
+CREATE POLICY "Users can insert their own projects" ON projects
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `folders`
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | | `user_id = auth.uid()` |
-| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` |
-| name | text | | `user_id = auth.uid()` |
-| project_id | uuid (FK → projects.id, nullable) | | `user_id = auth.uid()` |
-| color | text | Default: "#6B7280" | `user_id = auth.uid()` |
-| created_at | timestamp | | `user_id = auth.uid()` |
+| Column | Type | Description | RLS Policy | Encryption Status |
+|--------|------|-------------|------------|-------------------|
+| id | uuid (PK) | | `user_id = auth.uid()` | — (primary key) |
+| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` | — (foreign key) |
+| name | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| project_id | uuid (FK → projects.id, nullable) | | `user_id = auth.uid()` | — (foreign key reference) |
+| color | text | Default: "#6B7280" | `user_id = auth.uid()` | — (operational; visible for UI, non-sensitive) |
+| created_at | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sorting/history) |
 
-**WITH CHECK policy for folders:**
+**USING and WITH CHECK policies for folders:**
 ```sql
-ALTER TABLE folders ADD CONSTRAINT "Users can only insert their own folders" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own folders
+CREATE POLICY "Users can view their own folders" ON folders
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own folders (creation)
+CREATE POLICY "Users can insert their own folders" ON folders
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `reminders`
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | | `user_id = auth.uid()` |
-| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` |
-| note_id | uuid (FK → notes.id, nullable) | | `user_id = auth.uid()` |
-| title | text | | `user_id = auth.uid()` |
-| message | text | | `user_id = auth.uid()` |
-| trigger | jsonb | { type: "date"\|"time", value: string } | `user_id = auth.uid()` |
-| is_active | boolean | Default: true | `user_id = auth.uid()` |
-| created_at | timestamp | | `user_id = auth.uid()` |
+| Column | Type | Description | RLS Policy | Encryption Status |
+|--------|------|-------------|------------|-------------------|
+| id | uuid (PK) | | `user_id = auth.uid()` | — (primary key) |
+| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` | — (foreign key) |
+| note_id | uuid (FK → notes.id, nullable) | | `user_id = auth.uid()` | — (foreign key) |
+| title | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| message | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| trigger | jsonb | { type: "date"\|"time", value: string } | `user_id = auth.uid()` | — (operational metadata; visible for scheduling; non-sensitive time values) |
+| is_active | boolean | Default: true | `user_id = auth.uid()` | — (operational flag; visible for UI) |
+| created_at | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sorting/history) |
 
-**WITH CHECK policy for reminders:**
+**USING and WITH CHECK policies for reminders:**
 ```sql
-ALTER TABLE reminders ADD CONSTRAINT "Users can only insert their own reminders" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own reminders
+CREATE POLICY "Users can view their own reminders" ON reminders
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own reminders (creation)
+CREATE POLICY "Users can insert their own reminders" ON reminders
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `gmail_sync_state`
-| Column | Type | Description | RLS Policy |
-|--------|------|-------------|------------|
-| id | uuid (PK) | | `user_id = auth.uid()` |
-| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` |
-| gmail_message_id | text (unique) | Original Gmail message ID | `user_id = auth.uid()` |
-| subject | text | | `user_id = auth.uid()` |
-| sender | text | | `user_id = auth.uid()` |
-| received_at | timestamp | | `user_id = auth.uid()` |
-| snippet | text | Email snippet | `user_id = auth.uid()` |
-| link | text | Original Gmail permalink | `user_id = auth.uid()` |
-| last_synced | timestamp | | `user_id = auth.uid()` |
-| sync_status | text | "pending"\|"synced"\|"error" | `user_id = auth.uid()` |
+| Column | Type | Description | RLS Policy | Encryption Status |
+|--------|------|-------------|------------|-------------------|
+| id | uuid (PK) | | `user_id = auth.uid()` | — (primary key) |
+| user_id | uuid (FK → profiles.id) | RLS filter | `user_id = auth.uid()` | — (foreign key) |
+| gmail_message_id | text (unique) | Original Gmail message ID | `user_id = auth.uid()` | — (unique identifier; visible for deduplication) |
+| subject | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| sender | text | | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| received_at | timestamp | | `user_id = auth.uid()` | — (operational metadata; visible for sorting; non-sensitive date) |
+| snippet | text | Email snippet | `user_id = auth.uid()` | **encrypted** — client-side; visible only after unlock |
+| link | text | Original Gmail permalink | `user_id = auth.uid()` | — (original link; visible for read-access) |
+| last_synced | timestamp | | `user_id = auth.uid()` | — (timestamps; visible for sync history) |
+| sync_status | text | "pending"\|"synced"\|"error" | `user_id = auth.uid()` | — (operational status; visible for UI) |
 
-**WITH CHECK policy for gmail_sync_state:**
+**USING and WITH CHECK policies for gmail_sync_state:**
 ```sql
-ALTER TABLE gmail_sync_state ADD CONSTRAINT "Users can only insert their own gmail sync state" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own gmail sync state
+CREATE POLICY "Users can view their own gmail sync state" ON gmail_sync_state
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own gmail sync state (sync operations)
+CREATE POLICY "Users can insert their own gmail sync state" ON gmail_sync_state
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 #### `sync_metadata`
@@ -240,10 +288,15 @@ CHECK (user_id = auth.uid());
 | sync_token | text | Version marker (incremented per sync) | `user_id = auth.uid()` |
 | device_id | text | Random UUID per-install | `user_id = auth.uid()` |
 
-**WITH CHECK policy for sync_metadata:**
+**USING and WITH CHECK policies for sync_metadata:**
 ```sql
-ALTER TABLE sync_metadata ADD CONSTRAINT "Users can only insert their own sync metadata" 
-CHECK (user_id = auth.uid());
+-- USING policy: users can select their own sync metadata
+CREATE POLICY "Users can view their own sync metadata" ON sync_metadata
+FOR SELECT USING (user_id = auth.uid());
+
+-- WITH CHECK policy: users can insert their own sync metadata (sync operations)
+CREATE POLICY "Users can insert their own sync metadata" ON sync_metadata
+FOR INSERT WITH CHECK (user_id = auth.uid());
 ```
 
 ---
@@ -304,13 +357,27 @@ Separate passphrase from master password; enables data restoration on new device
 ```
 On first run after master password:
   • Cryptographically generate 256-bit recovery key
-  • Display to user once; allow copying and downloading
-  • Derive K_recovery = PBKDF2(recoveryKey, recoverySalt, 100000, 256)
-  • recoverySalt = SHA256("getitdone-recovery:" + userId)
+  • Display to user once; allow copying and downloading (raw key never transmitted)
+  • Derive K_recovery using HKDF with context separation:
+    • info = "getitdone-recovery-v1"
+    • salt = randomly generated 16-byte value, stored in key metadata
+    • IKM = recoveryKey (raw 256-bit value, the displayed recovery key)
+    • N = 0 (counter for versioning)
+    • PRK = HKDF-SHA256(ikm=ICM, salt=salt, info=info, L=32)
+  • K_recovery = PRK (256-bit key used to wrap DEK)
   • Wrap DEK with both: wDEK_MDK = AES_GCM_encrypt(MDK, DEK, nonce), wDEK_recovery = AES_GCM_encrypt(K_recovery, DEK, nonce)
-  • Store wDEK_recovery encrypted in Supabase (under server-access-controlled path)
+  • Store wDEK_recovery encrypted in Supabase (under access-controlled path; no server-side secret required to unwrap — only the user's K_recovery is needed)
   • Optionally also store encrypted wDEK_recovery in Google Drive backup
   • User warned: "Lose both master password AND recovery key = data unrecoverable permanently"
+
+Key metadata record (stored in userPreferences ObjectStore):
+  { recoverySalt, recoveryKeyVersion, kdfIterations, lastUpdated }
+  
+Recovery key rotation:
+  • User provides old recovery key → derive K_recovery_old using same HKDF process
+  • Unwrap DEK with K_recovery_old
+  • Wrap DEK with new K_recovery → new wDEK_recovery
+  • Store new wDEK_recovery; old key invalidated
 ```
 
 ### Recovery Workflow (RESOLVED)
@@ -409,12 +476,53 @@ Requirements (RESOLVED):
 ```
 
 ### Backup Policy (RESOLVED)
-- **Frequency:** User-initiated (manual trigger from app settings)
-- **Scope:** Default: notes + projects/folders/tags + reminders + Gmail metadata + sync metadata + wrapped keys
+- **Frequency:** User-initiated (manual trigger from app settings); encryption occurs on the user's device just before upload
+- **Scope:** Default: notes + projects/folders/tags + reminders + Gmail metadata + sync metadata + encrypted wrapped keys (wDEK_MDK and optionally wDEK_recovery)
 - **Retention:** User-controlled; no automatic cleanup
 - **Verification:** On restore, verify checksums match; reject tampered backups
 - **Quota awareness:** Google Drive free tier (15GB shared); avoid large backups
-- **Category exclusion:** User can deselect categories; minimum always includes notes + wrapped keys
+- **Category exclusion:** User can deselect categories; minimum always includes notes + encrypted wrapped keys (required for restoration)
+- **Privacy guarantee:** Only encrypted backup data is uploaded to Google Drive; no plaintext private content is transmitted or stored in the cloud
+
+### Backup Workflow (RESOLVED) — Updated Notes
+```
+┌─────────────────────┐
+│  User enables backup│
+│  (in app settings)  │
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│  On user initiation:│
+│  1. App unlocks     │
+│     (master password entered) │
+│  2. DEK derived from MDK │
+│  3. For each selected category: │
+│     a. Fetch encrypted blob from Supabase │
+│     b. Decrypt with DEK (plaintext exists temporarily in device memory during unlocked operation) │
+│     c. Re-encrypt with Google Drive key (K_backup = HKDF(MDK, "getitdrive:" + backupSalt, 32 bytes)) │
+│     d. Upload encrypted blob to Google Drive API │
+│  4. App locks        │
+│     (master password cleared from memory to extent supported by browser) │
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│  Store as encrypted JSON files │
+│  Path: getitdone/backup/{userId}/backup-{ver}.json.enc │
+│  Metadata: backup-metadata-{ver}.json (includes wrapped keys, non-sensitive sync info) │
+└─────────────────────┘
+```
+
+### Restoration Workflow (RESOLVED)
+1. User initiates "Restore from Drive" in app settings
+2. User selects backup file (or lists available backups)
+3. User enters master password → MDK derived
+4. User enters recovery key → K_recovery derived (HKDF process)
+5. Backup decrypted: DEK recovered from wrapped keys (wDEK_MDK or wDEK_recovery)
+6. All notes re-encrypted with DEK and written to IndexedDB
+7. Supabase sync metadata updated
+8. App normal operation resumes (app remains locked until user explicitly unlocks)
 
 ### Restore Workflow (RESOLVED)
 1. User initiates "Restore from Drive" in app settings
@@ -453,7 +561,9 @@ Requirements (RESOLVED):
 | **Availability** | Offline-first; sync when connectivity restored |
 | **Key Separation** | Master password ≠ recovery key ≠ Google OAuth token |
 | **Recovery** | Recovery key enables device migration without master password |
-| **Forward Secrecy** | Compromise of one device doesn't compromise historical data on others |
+| **Device Isolation** | Compromise of one device's master password does not automatically compromise data on other devices or the recovery key; each device's data requires its own master password or recovery key for decryption |
+|
+| **Note on Forward Secrecy** | The current key hierarchy does not implement true forward secrecy as defined by cryptographic protocol standards (where compromise of long-term keys does not compromise past session keys). Instead, the architecture provides *device isolation*: each device's data is protected by that device's master password or recovery key. Compromising one device's master password exposes only that device's data; other devices' data and the recovery key remain protected. If the same master password is used across devices, all devices are equally affected. |
 
 ### Trust Boundary Diagram (RESOLVED)
 ```
@@ -488,9 +598,20 @@ Each note carries: `content_version`, `content_hash`, `last_local_edited`, `sync
 ### Sync Process (RESOLVED)
 1. **Initial load:** Fetch from Supabase → load version vectors → load from IndexedDB → decrypt with MDK
 2. **Local edit:** Encrypt → store IndexedDB → increment content_version → queue sync packet
-3. **Outgoing sync (online):** Fetch pending → compare content_version → send update → update local state → remove from queue (if sent) or keep as "failed"
-4. **Incoming sync (realtime/poll):** On change event → compare remote content_version vs local → if remote > local → download/decrypt/replace; if local > remote → silent win (last-edit-wins); if same → no action
-5. **Conflict resolution (deterministic latest-edit-wins):** Compare content_version integers → higher wins; if equal → use hybrid logical timestamp + device ID as tie-breaker; assign canonical server revision on sync
+3. **Outgoing sync (online):** Fetch pending → construct HLC from (physical_timestamp, logical_counter, device_id) → send HLC + content_version + payload → update local state → remove from queue (if sent) or keep as "failed"
+4. **Incoming sync (realtime/poll):** On change event → receive remote HLC + content_version → compare remote HLC vs local HLC:
+   • HLC comparison: (physical_timestamp1 > physical_timestamp2) OR (physical_timestamps_equal AND logical_counter1 > logical_counter2) OR (physical_timestamps_equal AND logical_counters_equal AND device_id1 > device_id2 as tie-breaker)
+   • If remote HLC > local HLC → download/decrypt/replace
+   • If local HLC > remote HLC → silent win (last-edit-wins)
+   • If HLCs equal → no action (concurrent edit with same timestamp; resolved by device ID tie-breaker already applied at source)
+5. **Conflict resolution (deterministic latest-edit-wins):**
+   • content_version kept as revision metadata (monotonically incremented per edit) — not used as primary win indicator
+   • HLC (Hybrid Logical Clock) provides deterministic ordering across devices:
+     - Physical timestamp (server-side when possible, client-side monotonic otherwise)
+     - Logical counter (incremented per edit on that device)
+     - Device ID (unique per installation; final tie-breaker when physical time and logical counters are equal)
+   • No duplicate notes, no conflict notifications, no manual merge interface (initial version)
+   • Limitations: True chronological intent cannot always be guaranteed for disconnected devices with incorrect clocks; HLC provides deterministic ordering but not wall-clock accuracy
 
 ### Key-Loss Scenarios Table (RESOLVED)
 | Scenario | Outcome | User Action |
