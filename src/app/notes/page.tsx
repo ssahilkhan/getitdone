@@ -265,7 +265,7 @@ export default function NotesPage() {
                                     ? "inline-flex items-center rounded-md bg-indigo-100 px-2.5 py-1 text-xs font-medium text-indigo-600"
                                     : "inline-flex items-center rounded-md border border-indigo-300 px-2.5 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-100"
                                 }
-                              )
+                              />
                             )
                           })}
                         </div>
