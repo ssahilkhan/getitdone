@@ -192,63 +192,6 @@ export async function encryptPayloadWithSafety(
   return { encryptedPayload: { ciphertext, tag, nonce }, newRecentNonces: updatedRecentNonces };
 }
 
-export async function wrapDEKWithSafety(
-  DEK: CryptoKey,
-  wrappingKey: CryptoKey,
-  nonceState: { recentNonces: Uint8Array[]; encryptionCounter: number }
-): Promise<{ nonce: Uint8Array; tag: Uint8Array; ciphertext: Uint8Array; version: number }> {
-  // Generate nonce with collision safety (same function as encrypt)
-  const { nonce, collisionDetected } = generateNonceWithSafety(
-    nonceState.recentNonces
-  );
-
-  // Record nonce in recent nonces
-  const updatedRecentNonces = [
-    ...nonceState.recentNonces,
-    nonce,
-  ].slice(-RECENT_NONCE_COUNT);
-
-  // Update persistence
-  const newCounter = await incrementEncryptionCounter(nonceState.encryptionCounter);
-
-  // Encrypt the DEK with the wrapping key
-  const encryptResult = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
-    wrappingKey,
-    await crypto.subtle.exportKey("raw", DEK)
-  );
-
-  const tag = new Uint8Array(encryptResult.slice(encryptResult.byteLength - 16));
-  const ciphertext = new Uint8Array(encryptResult.slice(0, encryptResult.byteLength - 16));
-
-  return { nonce, tag, ciphertext, version: newCounter };
-}
-
-export async function unwrapDEKWithSafety(
-  wrapped: {
-    nonce: Uint8Array;
-    tag: Uint8Array;
-    ciphertext: Uint8Array;
-    version: number;
-  },
-  wrappingKey: CryptoKey
-): Promise<CryptoKey> {
-  // FIXED: Use crypto.subtle.decrypt() not encrypt()
-  const result = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: wrapped.nonce },
-    wrappingKey,
-    wrapped.ciphertext.concat(wrapped.tag)
-  );
-
-  return crypto.subtle.importKey(
-    "raw",
-    new Uint8Array(result),
-    "AES-GCM",
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
 export async function decryptPayloadWithSafety(
   key: CryptoKey,
   ciphertext: Uint8Array,
