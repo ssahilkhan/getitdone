@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Local environment
+.env.local
+
+# TypeScript
+*.tsbuildinfo
+*.tsbuildhash
+
+# Next.js
+.next/
+out/
+
+# Tailwind
+.css.cache
+
+# Vercel
+.vercel
+
+# Supabase
+supabase/.env
+
+# Architecture docs (keep for reference)
+ARCHITECTURE.md
