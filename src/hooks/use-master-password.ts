@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import {
   deriveMDK,
   deriveKRecovery,
@@ -296,8 +296,8 @@ export function useMasterPassword() {
 
   return {
     // State
-    isUnlocked,
-    keyVersion,
+    isUnlocked: state.isUnlocked,
+    keyVersion: state.keyVersion,
     encryptionCounter: state.encryptionCounter,
     deviceId: state.deviceId,
     salt: state.salt,

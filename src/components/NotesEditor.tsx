@@ -78,6 +78,7 @@ const useNotes = () => {
   const [selectedProjectFilter, setSelectedProjectFilter] = useState<string | null>(null);
   const [selectedFolderFilter, setSelectedFolderFilter] = useState<string | null>(null);
   const [selectedTagFilter, setSelectedTagFilter] = useState<string | null>(null);
+  const [allTags, setAllTags] = useState<string[]>([]);
 
   // Reminder state
   const [showReminderForm, setShowReminderForm] = useState(false);
@@ -128,7 +129,7 @@ const useNotes = () => {
     const title = titleMatch ? titleMatch[1].trim() : "Reminder";
 
     return { title, dueDate };
-  }, [content]);
+  }, []);
 
   // Decode a Uint8Array to string (for display)
   const decodeUint8Array = (arr: Uint8Array): string => {
@@ -369,7 +370,7 @@ const useNotes = () => {
       setSaveStatus("error");
       return false;
     }
-  }, [isUnlocked, mdk, notes, currentNoteId, state.keyVersion]);
+  }, [isUnlocked, mdk, notes, currentNoteId]);
 
   // Create a new note
   const createNote = useCallback(async (title: string = "New Note", projectId: string = "", folderId: string = "") => {
@@ -506,6 +507,16 @@ const useNotes = () => {
     setSelectedTagFilter(tagName);
   }, []);
 
+  // Set reminders for note state (local)
+  const [remindersForNote, setRemindersForNoteState] = useState<StoredReminder[]>([]);
+
+  // Load reminders for the current note
+  const loadRemindersForNote = useCallback(async (noteId: string) => {
+    const reminders = await indexedDBPersistence.getRemindersForNote(noteId);
+    // We'll store them in a local state or pass them up
+    setRemindersForNoteState(reminders);
+  }, []);
+
   // Create a new reminder for the current note or as standalone
   const createReminder = useCallback(async (title: string, dueDate: Date) => {
     if (!isUnlocked || !mdk) return;
@@ -533,16 +544,6 @@ const useNotes = () => {
 
     setShowReminderForm(false);
   }, [isUnlocked, mdk, currentNoteId, loadRemindersForNote]);
-
-  // Load reminders for the current note
-  const loadRemindersForNote = useCallback(async (noteId: string) => {
-    const reminders = await indexedDBPersistence.getRemindersForNote(noteId);
-    // We'll store them in a local state or pass them up
-    setRemindersForNoteState(reminders);
-  }, []);
-
-  // Set reminders for note state (local)
-  const [remindersForNote, setRemindersForNoteState] = useState<StoredReminder[]>([]);
 
   // Edit a reminder
   const editReminder = useCallback(async (reminder: StoredReminder, updates: Partial<StoredReminder>) => {
@@ -698,8 +699,6 @@ const useNotes = () => {
       // Ignore errors if db is not ready
     }
     return Array.from(allTags);
-  }, [notes]);
-
   // Get filtered notes based on project/folder/tag
   const getFilteredNotes = useCallback(() => {
     let filtered = [...notes];
@@ -760,8 +759,8 @@ const useNotes = () => {
 
     // Loaders
     loadProjects,
-    loadFoldersForProject,
+    loadFoldersForProject
   };
 };
-
+ 
 export default useNotes;

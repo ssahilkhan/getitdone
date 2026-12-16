@@ -1,11 +1,13 @@
 // Browser Notification Permission and Management
 
 // Check if browser notifications are supported
-export const isNotificationSupported = "Notification" in window;
+export const isNotificationSupported = (): boolean => {
+  return typeof window !== "undefined" && "Notification" in window;
+};
 
 // Request permission for notifications
 export const requestNotificationPermission = async (): Promise<NotificationPermission> => {
-  if (!("Notification" in window)) {
+  if (!isNotificationSupported()) {
     return "denied";
   }
   const permission = await Notification.requestPermission();
@@ -14,7 +16,7 @@ export const requestNotificationPermission = async (): Promise<NotificationPermi
 
 // Check current permission status
 export const getNotificationPermissionStatus = (): NotificationPermission => {
-  if (!("Notification" in window)) {
+  if (!isNotificationSupported()) {
     return "default";
   }
   return Notification.permission;
@@ -25,7 +27,7 @@ export const showNotification = (
   title: string,
   options: NotificationOptions = {}
 ): Notification | null => {
-  if (!("Notification" in window) || Notification.permission !== "granted") {
+  if (!isNotificationSupported() || Notification.permission !== "granted") {
     return null;
   }
   return new Notification(title, options);
@@ -33,7 +35,7 @@ export const showNotification = (
 
 // Check if we have permission to show notifications
 export const canShowNotifications = (): boolean => {
-  if (!("Notification" in window)) {
+  if (!isNotificationSupported()) {
     return false;
   }
   return Notification.permission === "granted";
