@@ -7,6 +7,7 @@ node_modules/
 # TypeScript
 *.tsbuildinfo
 *.tsbuildhash
+*.txt  temp files from debugging
 
 # Next.js
 .next/
