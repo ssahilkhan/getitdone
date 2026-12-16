@@ -7,7 +7,17 @@ node_modules/
 # TypeScript
 *.tsbuildinfo
 *.tsbuildhash
-*.txt  temp files from debugging
+
+# Test output and reports (local only)
+ts_errors*.txt
+ts_check*.txt
+jest_output*.txt
+next_build*.txt
+FINAL_*.md
+YES_We_Have_Frontend.txt
+ANSWER_Yes_We_Have_Frontend.md
+YES_We_Have_Frontend.txt
+*.md temp files from debugging
 
 # Next.js
 .next/
@@ -21,6 +31,12 @@ out/
 
 # Supabase
 supabase/.env
+
+# Local environment variables (never commit these)
+# Create .env.local with your Supabase credentials:
+# NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
+# NEXT_PUBLIC_SUPABASE_ANON_KEY=your_anon_key
+# NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_your_key
 
 # Architecture docs (keep for reference)
 ARCHITECTURE.md
