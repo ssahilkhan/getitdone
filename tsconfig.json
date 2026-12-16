@@ -1,11 +1,7 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
+    "target": "esnext",
+    "lib": ["esnext", "dom"],
     "module": "ESNext",
     "moduleResolution": "node",
     "strict": true,
@@ -22,9 +18,7 @@
     },
     "allowJs": true,
     "noEmit": true,
-    "incremental": true,
-    "resolveJsonModule": true,
-    "jsx": "react-jsx",
+    "jsx": "react",
     "plugins": [
       {
         "name": "next"
