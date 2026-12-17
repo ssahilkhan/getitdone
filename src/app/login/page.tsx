@@ -18,8 +18,7 @@ export default function LoginPage() {
       const { error: signInError } = await supabase.auth.signInWithOAuth({
         provider: "google",
         options: {
-          // Redirect to the current page after auth
-          // supabase will handle the callback
+          redirectTo: `${window.location.origin}/auth/callback`,
         },
       });
 
@@ -62,7 +61,7 @@ export default function LoginPage() {
   }
 
   return (
-    <min-h-screen bg-gray-50 flex items-center justify-center p-4>
+    <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
       <div className="max-w-md w-full space-y-8">
         <div />
         <h2 className="mt-6 text-2xl font-bold tracking-tight text-gray-900">
@@ -91,6 +90,6 @@ export default function LoginPage() {
           By signing in, you agree to our <a href="#" className="underline text-indigo-600">Terms</a> and <a href="#" className="underline text-indigo-600">Privacy Policy</a>.
         </p>
       </div>
-    </min-h-screen>
+    </div>
   );
 }

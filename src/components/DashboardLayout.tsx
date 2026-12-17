@@ -2,24 +2,24 @@
 
 import { useEffect } from "react";
 import { supabase } from "@/lib/supabase-client";
-import { useNavigate } from "react-router-dom";
+import { useRouter } from "next/navigation";
 
 function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const navigate = useNavigate();
+  const router = useRouter();
 
   useEffect(() => {
     // Check if user is authenticated
     const { data, error } = supabase.auth.getSession();
 
     if (error) {
-      navigate("/login");
+      router.replace("/login");
       return;
     }
 
     if (!data.session) {
-      navigate("/login");
+      router.replace("/login");
     }
-  }, [navigate]);
+  }, [router]);
 
   return children;
 }

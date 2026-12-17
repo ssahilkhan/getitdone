@@ -18,7 +18,7 @@
     "postcss": "^8.5.35",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.7",
+    
     "react-typescript": "^1.0.0",
     "tailwindcss": "^4.3.5",
     "ts-node-dev": "^2.0.0",

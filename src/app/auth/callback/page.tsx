@@ -2,10 +2,10 @@
 
 import { useEffect } from "react";
 import { supabase } from "@/lib/supabase-client";
-import { useNavigate } from "react-router-dom";
+import { useRouter } from "next/navigation";
 
 export default function AuthCallback() {
-  const navigate = useNavigate();
+  const router = useRouter();
 
   useEffect(() => {
     const handleCallback = async () => {
@@ -16,22 +16,22 @@ export default function AuthCallback() {
       if (error) {
         // There was an error, maybe the user denied permission
         // Redirect back to login or show error
-        navigate("/login");
+        router.replace("/login");
         return;
       }
 
       // Check if we have a session
       if (data.session) {
         // User is signed in, redirect to dashboard
-        navigate("/");
+        router.replace("/notes");
       } else {
         // No session - redirect to login
-        navigate("/login");
+        router.replace("/login");
       }
     };
 
     handleCallback();
-  }, [navigate]);
+  }, [router]);
 
   // Return loading UI while callback processes
   return null;
