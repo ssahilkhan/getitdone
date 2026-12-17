@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { indexedDBPersistence } from "@/lib/indexeddb-persistence";
 import { useMasterPassword } from "@/hooks/use-master-password";
 import useNotes from "@/components/NotesEditor";
 import { RemindersCenter } from "@/components/RemindersCenter";
@@ -24,6 +25,11 @@ export default function NotesPage() {
     setFolderFilter,
     setTagFilter,
     allTags,
+    selectedProjectFilter,
+    selectedFolderFilter,
+    selectedTagFilter,
+    loadProjects,
+    shouldAutoLock,
   } = useNotes();
 
   const [viewMode, setViewMode] = useState<"card" | "compact" | "timeline">("card");

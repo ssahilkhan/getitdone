@@ -699,6 +699,8 @@ const useNotes = () => {
       // Ignore errors if db is not ready
     }
     return Array.from(allTags);
+  }, [notes]);
+
   // Get filtered notes based on project/folder/tag
   const getFilteredNotes = useCallback(() => {
     let filtered = [...notes];
@@ -721,6 +723,9 @@ const useNotes = () => {
   return {
     // State
     notes,
+    noteTabs,
+    getCurrentNote,
+    shouldAutoLock,
     currentNoteId,
     isDirty,
     saveStatus,
