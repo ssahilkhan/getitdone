@@ -1,814 +1,317 @@
-// Gmail API Service
-// Handles OAuth, email import, incremental sync, and IndexedDB persistence
-// All private email content is encrypted before persistence.
+"use client";
 
-// ============================================
-// Scopes and Constants
-// ============================================
+/*
+ * Gmail (read-only) integration.
+ *
+ * OAuth choice
+ *   Scope: ONLY https://www.googleapis.com/auth/gmail.readonly.
+ *   Flow:  OAuth 2.0 "implicit" redirect flow (response_type=token) with a random
+ *          `state` check, redirecting to <origin>/gmail/callback.
+ *   Why:   the authorization-code + PKCE flow cannot be completed from a pure
+ *          browser client with a Google "Web application" client: Google's token
+ *          endpoint still demands a client_secret, and a secret must never be
+ *          embedded in browser code. The implicit flow needs no secret and no
+ *          third-party script. Trade-offs: access tokens last ~1 hour and there is
+ *          no refresh token, so when the token expires (or access is revoked) the
+ *          UI shows "Reconnect" (a one-click re-consent). If you later add a tiny
+ *          backend holding the secret, swap in code+PKCE here.
+ *   Storage: tokens are encrypted with the vault session
+ *          (session.encryptJSON(tokens, 'gmail-token')) and stored in the IndexedDB
+ *          meta store under 'gmail-token'. Only the short-lived `state` lives in
+ *          sessionStorage.
+ *
+ * Google Cloud Console setup
+ *   1. Create a project, enable the "Gmail API".
+ *   2. OAuth consent screen: add scope gmail.readonly (add yourself as test user
+ *      while the app is in "Testing").
+ *   3. Credentials -> Create OAuth client ID -> type "Web application".
+ *      Authorized redirect URI: <origin>/gmail/callback
+ *      (e.g. http://localhost:3000/gmail/callback). Authorized JS origin: <origin>.
+ *   4. Put the client ID in NEXT_PUBLIC_GOOGLE_CLIENT_ID (.env.local).
+ */
 
-// Gmail API read-only scope (minimum necessary permissions)
-export const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+import type { CryptoSession } from "./crypto-service";
+import { indexedDBPersistence } from "./indexeddb-persistence";
+import { getItem, putItem, type EmailPayload } from "./vault";
 
-// OAuth endpoint constants
-const GOOGLE_OAUTH_ENDPOINT = "https://oauth2.googleapis.com/token";
-const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+export const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+export const GMAIL_TOKEN_META = "gmail-token";
+export const GMAIL_TOKEN_CONTEXT = "gmail-token";
+const STATE_KEY = "gmail-oauth-state";
+const API = "https://gmail.googleapis.com/gmail/v1/users/me";
 
-// Storage keys for Gmail credentials (encrypted in IndexedDB)
-const GMAIL_CREDENTIALS_KEY = "gmail-credentials";
-const SYNC_METADATA_KEY = "gmail-sync-metadata";
-
-// ============================================
-// OAuth Authentication
-// ============================================
-
-// Generate code verifier for PKCE
-function generateCodeVerifier(): string {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g)
-    .replace(/\//g)
-    .replace(/=+$/, "");
-}
-
-// Generate code challenge from verifier
-async function generateCodeChallenge(codeVerifier: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(codeVerifier);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return btoa(String.fromCharCode(...new Uint8Array(digest)))
-    .replace(/\+/g)
-    .replace(/\//g)
-    .replace(/=+$/, "");
-}
-
-// Initiate Gmail OAuth flow
-// Opens a popup window for user to authorize Gmail access
-export async function startGmailOAuth(
-  onSuccess: (credentials: GmailOAuthCredentials) => void,
-  onError: (error: string) => void
-): Promise<void> {
-  // Generate state parameter to prevent CSRF
-  const state = crypto.randomUUID();
-  const codeVerifier = generateCodeVerifier();
-  const codeChallenge = await generateCodeChallenge(codeVerifier);
-
-  // Build authorization URL
-  const authParams = new URLSearchParams({
-    client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID || "",
-    redirect_uri: `${window.location.origin}/api/gmail/callback`,
-    response_type: "code",
-    scope: GMAIL_READONLY_SCOPE,
-    state,
-    code_challenge: codeChallenge,
-    code_challenge_method: "S256",
-    prompt: "select_account",
-  });
-
-  // Open authorization popup
-  const popupWindow = window.open(
-    `${GOOGLE_AUTH_ENDPOINT}?${authParams.toString()}`,
-    "GmailAuth",
-    "width=600,height=600,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes"
-  );
-
-  if (!popupWindow) {
-    onError("Popup blocked. Please allow popups for this site.");
-    return;
-  }
-
-  // Listen for message from the popup (callback URL)
-  const messageHandler = async (event: MessageEvent) => {
-    if (event.origin !== window.location.origin) return;
-    if (event.data?.type !== "gmail-oauth-callback") return;
-
-    // Remove the message listener once handled
-    popupWindow.removeEventListener("message", messageHandler);
-
-    if (event.data?.error) {
-      onError(event.data.error);
-      return;
-    }
-
-    if (event.data?.code) {
-      try {
-        const credentials = await exchangeCodeForTokens(event.data.code, codeVerifier);
-        onSuccess(credentials);
-      } catch (err) {
-        onError(err instanceof Error ? err.message : "Unknown OAuth error");
-      }
-    }
-  };
-
-  popupWindow.addEventListener("message", messageHandler);
-
-  // Auto-close after a timeout if not completed
-  const timeoutId = setTimeout(() => {
-    popupWindow.close();
-    popupWindow.removeEventListener("message", messageHandler);
-    onError("OAuth flow timed out. Please try again.");
-  }, 30000);
-
-  // Listen for popup close
-  const popupCloseHandler = () => {
-    clearTimeout(timeoutId);
-    popupWindow.removeEventListener("message", messageHandler);
-  };
-  popupWindow.addEventListener("close", popupCloseHandler);
-}
-
-// Exchange authorization code for tokens
-async function exchangeCodeForTokens(
-  code: string,
-  codeVerifier: string
-): Promise<GmailOAuthCredentials> {
-  const postBody = new URLSearchParams({
-    code,
-    client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID || "",
-    code_verifier: codeVerifier,
-    grant_type: "authorization_code",
-  });
-
-  const response = await fetch(GOOGLE_OAUTH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: postBody,
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json();
-    throw new Error(
-      errorData.error_description || `OAuth error: ${response.status}`
-    );
-  }
-
-  const tokenData = await response.json();
-
-  // Return credentials with expiration tracking
-  const expiresAt = tokenData.expires_in
-    ? Date.now() + tokenData.expires_in * 1000
-    : Date.now() + 3600 * 1000; // 1 hour default
-
-  return {
-    access_token: tokenData.access_token,
-    refresh_token: tokenData.refresh_token,
-    expires_at: expiresAt,
-    scope: tokenData.scope || GMAIL_READONLY_SCOPE,
-  };
-}
-
-// Refresh access token using refresh token
-export async function refreshGmailToken(
-  refreshToken: string
-): Promise<{ access_token: string; expires_at: number }> {
-  const postBody = new URLSearchParams({
-    client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID || "",
-    refresh_token: refreshToken,
-    grant_type: "refresh_token",
-  });
-
-  const response = await fetch(GOOGLE_OAUTH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: postBody,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Token refresh failed: ${response.status}`);
-  }
-
-  const tokenData = await response.json();
-
-  const expiresAt = tokenData.expires_in
-    ? Date.now() + tokenData.expires_in * 1000
-    : Date.now() + 3600 * 1000;
-
-  return {
-    access_token: tokenData.access_token,
-    expires_at: expiresAt,
-  };
-}
-
-// ============================================
-// Email Data Types
-// ============================================
-
-// OAuth credentials returned from Gmail login
-export interface GmailOAuthCredentials {
-  access_token: string;
-  refresh_token: string;
-  expires_at: number; // ms since epoch
+export interface GmailTokens {
+  accessToken: string;
+  /** epoch ms */
+  expiresAt: number;
   scope: string;
+  connectedAt: number;
 }
 
-// Parsed email data from Gmail API
-export interface ParsedEmail {
-  id: string; // Gmail message ID
-  subject: string;
-  sender: string; // email address
-  receivedDate: Date;
-  textBody: string; // plain text version
-  htmlBody?: string; // optional HTML version
-  link: string; // Gmail permalink URL
-  snippet: string; // Gmail snippet/preview
+export class GmailAuthError extends Error {
+  constructor(message = "Gmail access expired or was revoked. Please reconnect.") {
+    super(message);
+    this.name = "GmailAuthError";
+  }
 }
 
-// ============================================
-// Core Gmail Service Class
-// ============================================
+export function getClientId(): string | null {
+  const id = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+  return id && id.trim() ? id.trim() : null;
+}
 
-export class GmailService {
-  private db: IDBDatabase | null = null;
-  private mdk: CryptoKey | null = null; // Master Derived Key for encryption
-  private credentials: GmailOAuthCredentials | null = null;
-  private readonly onReadyResolve: ((db: IDBDatabase) => void) | null = null;
-  private readonly onReadyReject: ((err: any) => void) | null = null;
-  private readonly readyPromise: Promise<IDBDatabase>;
+export function isGmailConfigured(): boolean {
+  return getClientId() !== null;
+}
 
-  constructor() {
-    this.readyPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      this.onReadyResolve = resolve;
-      this.onReadyReject = reject;
-    });
-  }
+// ---------- pure parsing helpers (exported for tests) ----------
 
-  // Initialize IndexedDB
-  async init(): Promise<IDBDatabase> {
-    // If database is already open, return it immediately
-    if (this.db) {
-      return this.db;
-    }
+export interface GmailHeader { name: string; value: string }
+export interface GmailPart {
+  mimeType?: string;
+  filename?: string;
+  headers?: GmailHeader[];
+  body?: { size?: number; data?: string; attachmentId?: string };
+  parts?: GmailPart[];
+}
+export interface GmailMessage {
+  id: string;
+  threadId: string;
+  snippet?: string;
+  internalDate?: string;
+  payload?: GmailPart;
+}
 
-    // If there's already a pending request, wait for it
-    if (this.onReadyResolve && this.onReadyReject) {
-      return this.readyPromise.then(
-        (db) => db,
-        (err) => { throw err; }
-      );
-    }
+/** Decode Gmail's base64url (RFC 4648 §5) into a UTF-8 string. */
+export function decodeBase64Url(data: string): string {
+  if (!data) return "";
+  let b64 = data.replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder("utf-8").decode(bytes);
+}
 
-    // Start the initialization
-    this._openDatabase();
-    return this.readyPromise;
-  }
+/** Case-insensitive header lookup. */
+export function getHeader(headers: GmailHeader[] | undefined, name: string): string {
+  const lower = name.toLowerCase();
+  return headers?.find((h) => h.name.toLowerCase() === lower)?.value.trim() ?? "";
+}
 
-  private _openDatabase(): void {
-    // Check if IndexedDB is available
-    if (!("indexedDB" in window)) {
-      if (this.onReadyReject) {
-        this.onReadyReject(new Error("IndexedDB not supported"));
+const ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", "#39": "'",
+};
+
+/** Strip HTML to readable plain text. */
+export function htmlToText(html: string): string {
+  return html
+    .replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e: string) => {
+      if (e[0] === "#") {
+        const code = e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        if (e === "#39") return "'";
+        return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
       }
-      return;
-    }
+      return ENTITIES[e.toLowerCase()] ?? m;
+    })
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
-    const request = window.indexedDB.open("getitdone-db", 5); // v5 for Gmail
-
-    request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-      const oldVersion = (event.target as IDBOpenDBRequest).oldVersion;
-
-      // v5: set up gmail records and sync metadata stores
-      if (!db.objectStoreNames.contains("records")) {
-        const recordsStore = db.createObjectStore("records", { keyPath: "id" });
-        recordsStore.createIndex("byUserKey", "userKey", { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains("meta")) {
-        db.createObjectStore("meta", { keyPath: "key" });
-      }
-
-      // v5 migration: set up Gmail-specific stores
-      if (oldVersion < 5) {
-        // Ensure records and meta stores exist (they should from v3/v4)
-      }
-    };
-
-    request.onsuccess = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-      this.db = db;
-      if (this.onReadyResolve) {
-        const resolve = this.onReadyResolve;
-        this.onReadyResolve = null;
-        this.onReadyReject = null;
-        resolve(db);
-      }
-    };
-
-    request.onerror = (event) => {
-      const err = (event.target as IDBOpenDBRequest).error;
-      console.error("IndexedDB error:", err);
-      if (this.onReadyReject) {
-        this.onReadyReject(err);
-      }
-    };
+function findPart(part: GmailPart | undefined, mime: string): string | null {
+  if (!part) return null;
+  if (part.mimeType === mime && part.body?.data && !part.filename) return decodeBase64Url(part.body.data);
+  for (const p of part.parts ?? []) {
+    const found = findPart(p, mime);
+    if (found !== null) return found;
   }
+  return null;
+}
 
-  async waitUntilReady(): Promise<void> {
-    await this.readyPromise;
+/** Extract readable body: prefer text/plain, fall back to stripped text/html. */
+export function extractBody(payload: GmailPart | undefined): string {
+  if (!payload) return "";
+  const plain = findPart(payload, "text/plain");
+  if (plain && plain.trim()) return plain.trim();
+  const html = findPart(payload, "text/html");
+  if (html && html.trim()) return htmlToText(html);
+  return "";
+}
+
+export function gmailLink(id: string): string {
+  return `https://mail.google.com/mail/u/0/#inbox/${id}`;
+}
+
+export function emailItemId(gmailId: string): string {
+  return `gmail-${gmailId}`;
+}
+
+export function parseMessage(msg: GmailMessage, now: number = Date.now()): EmailPayload {
+  const h = msg.payload?.headers;
+  const headerDate = Date.parse(getHeader(h, "Date"));
+  const internal = msg.internalDate ? Number(msg.internalDate) : NaN;
+  return {
+    gmailId: msg.id,
+    threadId: msg.threadId,
+    subject: getHeader(h, "Subject") || "(no subject)",
+    from: getHeader(h, "From"),
+    date: Number.isFinite(internal) ? internal : Number.isFinite(headerDate) ? headerDate : now,
+    snippet: htmlToText(msg.snippet ?? ""),
+    body: extractBody(msg.payload),
+    link: gmailLink(msg.id),
+    savedAt: now,
+  };
+}
+
+// ---------- OAuth ----------
+
+function randomState(): string {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** Redirect the browser to Google's consent screen. */
+export function startGmailAuth(): void {
+  const clientId = getClientId();
+  if (!clientId) throw new Error("Gmail not configured");
+  const state = randomState();
+  sessionStorage.setItem(STATE_KEY, state);
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: `${window.location.origin}/gmail/callback`,
+    response_type: "token",
+    scope: GMAIL_SCOPE,
+    state,
+    include_granted_scopes: "true",
+    prompt: "consent",
+  });
+  window.location.assign(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+}
+
+/** Parse the callback URL hash, verify state and return tokens (not yet stored). */
+export function parseAuthCallback(hash: string, expectedState: string | null, now: number = Date.now()): GmailTokens {
+  const p = new URLSearchParams(hash.replace(/^#/, ""));
+  const err = p.get("error");
+  if (err) throw new Error(err === "access_denied" ? "Gmail access was denied." : `Google error: ${err}`);
+  if (!expectedState || p.get("state") !== expectedState) throw new Error("OAuth state mismatch; please try connecting again.");
+  const accessToken = p.get("access_token");
+  if (!accessToken) throw new Error("Google did not return an access token.");
+  const scope = p.get("scope") ?? "";
+  if (!scope.split(" ").includes(GMAIL_SCOPE)) throw new Error("Gmail read permission was not granted.");
+  const expiresIn = Number(p.get("expires_in") ?? "3600");
+  return { accessToken, expiresAt: now + expiresIn * 1000, scope, connectedAt: now };
+}
+
+/** Called by the callback page. Verifies state, encrypts and stores tokens. */
+export async function completeAuthFromHash(session: CryptoSession, hash: string): Promise<void> {
+  const expected = sessionStorage.getItem(STATE_KEY);
+  const tokens = parseAuthCallback(hash, expected);
+  await saveTokens(session, tokens);
+  sessionStorage.removeItem(STATE_KEY);
+}
+
+export async function saveTokens(session: CryptoSession, tokens: GmailTokens): Promise<void> {
+  const blob = await session.encryptJSON(tokens, GMAIL_TOKEN_CONTEXT);
+  await indexedDBPersistence.setMeta(GMAIL_TOKEN_META, blob);
+}
+
+export async function loadTokens(session: CryptoSession): Promise<GmailTokens | null> {
+  const blob = await indexedDBPersistence.getMeta<Parameters<CryptoSession["decryptJSON"]>[0]>(GMAIL_TOKEN_META);
+  if (!blob) return null;
+  try {
+    return await session.decryptJSON<GmailTokens>(blob, GMAIL_TOKEN_CONTEXT);
+  } catch {
+    return null;
   }
+}
 
-  // Set the MDK for encrypting email content
-  setMDK(mdk: CryptoKey): void {
-    this.mdk = mdk;
-  }
-
-  // Set OAuth credentials (stored encrypted)
-  setCredentials(credentials: GmailOAuthCredentials): void {
-    this.credentials = credentials;
-  }
-
-  getCredentials(): GmailOAuthCredentials | null {
-    return this.credentials;
-  }
-
-  // ============ OAuth Flow Helpers ============
-
-  // Store OAuth credentials encrypted in IndexedDB
-  async storeCredentials(credentials: GmailOAuthCredentials): Promise<void> {
-    if (!this.mdk || !this.db) throw new Error("Service not initialized");
-
-    // Encrypt the credentials JSON using the MDK
-    const credentialsJson = JSON.stringify({
-      access_token: credentials.access_token,
-      refresh_token: credentials.refresh_token,
-      expires_at: credentials.expires_at,
-      scope: credentials.scope,
-    });
-
-    const encoder = new TextEncoder();
-    const plaintext = encoder.encode(credentialsJson);
-
-    const { ciphertext, tag, nonce } = await encryptPayloadWithSafety(
-      this.mdk,
-      plaintext,
-      []
-    );
-
-    // Store encrypted credentials in IndexedDB
-    // Use a fixed key so we can overwrite on reconnect
-    await this.db!.transaction(["records"], "readwrite")
-      .objectStore("records")
-      .put(
-        {
-          id: GMAIL_CREDENTIALS_KEY,
-          userKey: GMAIL_CREDENTIALS_KEY,
-          ciphertext: ciphertext,
-          tag: tag,
-          nonce: nonce,
-          expiresAt: credentials.expires_at,
-          scope: credentials.scope,
-        },
-        GMAIL_CREDENTIALS_KEY
-      );
-  }
-
-  // Retrieve and decrypt OAuth credentials
-  async getCredentials(): Promise<GmailOAuthCredentials | null> {
-    if (!this.db) throw new Error("Database not ready");
-
-    // Look up credentials by fixed key
-    const transaction = this.db!.transaction(["records"], "readonly");
-    const store = transaction.objectStore("records");
-    const request = store.get(GMAIL_CREDENTIALS_KEY);
-
-    return new Promise<GmailOAuthCredentials | null>((resolve) => {
-      request.onsuccess = () => {
-        const result = request.result;
-        if (!result) {
-          resolve(null);
-          return;
-        }
-
-        // Decrypt the credentials using the MDK
-        try {
-          const encryptedData = {
-            ciphertext: result.ciphertext,
-            tag: result.tag,
-            nonce: result.nonce,
-          };
-
-          // Decrypt with AES-GCM using the MDK
-          const decrypted = decryptPayloadWithSafety(
-            this.mdk,
-            encryptedData,
-            []
-          );
-
-          const creds: GmailOAuthCredentials = {
-            access_token: decrypted,
-            refresh_token: "", // Would need separate storage
-            expires_at: result.expiresAt || 0,
-            scope: result.scope || GMAIL_READONLY_SCOPE,
-          };
-
-          this.credentials = creds;
-          resolve(creds);
-        } catch (e) {
-          console.error("Failed to decrypt credentials:", e);
-          resolve(null);
-        }
-      };
-
-      request.onerror = () => {
-        resolve(null);
-      };
-    });
-  }
-
-  // ============ Email Import ============
-
-  // Fetch emails from Gmail API and import them
-  async importEmails(
-    opt?: { maxResults?: number; pageToken?: string; sinceDate?: Date }
-  ): Promise<{
-    emails: ParsedEmail[];
-    nextPageToken: string | null;
-    syncToken: string | null;
-  }> {
-    // Get credentials
-    const creds = await this.getCredentials();
-    if (!creds) throw new Error("No Gmail credentials connected");
-
-    // Check if access token is expired and refresh if needed
-    const accessToken = Date.now() > creds.expires_at
-      ? await this._refreshAccessToken(creds.refresh_token)
-      : creds.access_token;
-
-    // Build query parameters
-    const maxResults = opt?.maxResults || 20;
-    const pageToken = opt?.pageToken || null;
-    const sinceDate = opt?.sinceDate ? Math.floor(opt.sinceDate.getTime() / 1000) : null;
-
-    // Build the Gmail API query
-    let query = `maxResults=${maxResults}`;
-    if (pageToken) query += `&pageToken=${pageToken}`;
-    if (sinceDate) query += `&${sinceDate}`;
-
-    const apiUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?${query}`;
-
-    const response = await fetch(apiUrl, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-
-    if (response.status === 401) {
-      // Token expired - try to refresh
-      const newAccessToken = await this._refreshAccessToken(creds.refresh_token);
-      // Recursive call with new token
-      return this.importEmails(opt);
-    }
-
-    if (response.status === 403) {
-      throw new Error("Permission denied. Please reconnect Gmail.");
-    }
-
-    if (!response.ok) {
-      throw new Error(`Gmail API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-
-    const emails: ParsedEmail[] = [];
-
-    // Fetch each message to get full details
-    for (const message of data.messages || []) {
-      const msgId = message.id;
-
-      // Check if already imported (duplicate prevention)
-      const alreadyImported = await this._isEmailImported(msgId);
-      if (alreadyImported) continue;
-
-      // Fetch full message
-      const msgResponse = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgId}?format=full`,
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        }
-      );
-
-      if (!msgResponse.ok) continue;
-
-      const msgData = await msgResponse.json();
-
-      // Parse the email
-      const parsed = this._parseGmailMessage(msgData);
-      if (parsed) {
-        // Encrypt and store the email
-        await this._storeEmail(parsed);
-        emails.push(parsed);
+/** Forget the stored tokens and (best effort) revoke them at Google. */
+export async function disconnectGmail(session: CryptoSession | null): Promise<void> {
+  if (session) {
+    const t = await loadTokens(session);
+    if (t) {
+      try {
+        await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(t.accessToken)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        });
+      } catch {
+        /* offline: still forget locally */
       }
     }
-
-    // Check for sync token (for incremental sync)
-    const syncToken = data.syncToken || null;
-    const nextPageToken = data.nextPageToken || null;
-
-    return {
-      emails,
-      nextPageToken: nextPageToken || null,
-      syncToken,
-    };
   }
+  await indexedDBPersistence.deleteMeta(GMAIL_TOKEN_META);
+}
 
-  // Check if email already imported (duplicate prevention)
-  private async _isEmailImported(messageId: string): Promise<boolean> {
-    if (!this.db) return false;
+export type GmailStatus = "not-configured" | "disconnected" | "connected" | "expired";
 
-    const transaction = this.db!.transaction(["records"], "readonly");
-    const store = transaction.objectStore("records");
-    const request = store.get(`gmail-msg-${messageId}`);
+export async function getGmailStatus(session: CryptoSession): Promise<GmailStatus> {
+  if (!isGmailConfigured()) return "not-configured";
+  const t = await loadTokens(session);
+  if (!t) return "disconnected";
+  return t.expiresAt - 30_000 <= Date.now() ? "expired" : "connected";
+}
 
-    return new Promise<boolean>((resolve) => {
-      request.onsuccess = () => {
-        resolve(request.result !== null);
-      };
-      request.onerror = () => {
-        resolve(false);
-      };
-    });
-  }
+// ---------- API ----------
 
-  // Parse a Gmail message into our internal format
-  private _parseGmailMessage(msg: any): ParsedEmail | null {
+async function gmailFetch<T>(token: string, path: string): Promise<T> {
+  const res = await fetch(`${API}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 401 || res.status === 403) {
+    // 403 can also be a disabled API / quota; surface the reason when present.
+    let reason = "";
     try {
-      // Extract id
-      const id = msg.id || "";
-
-      // Extract subject from headers
-      const subjectHeader = msg.payload?.headers?.find(
-        (h: any) => h.name === "Subject"
-      );
-      const subject = subjectHeader ? subjectHeader.value : "";
-
-      // Extract from headers
-      const fromHeader = msg.payload?.headers?.find(
-        (h: any) => h.name === "From"
-      );
-      const sender = fromHeader ? fromHeader.value : "";
-
-      // Extract date
-      const dateHeader = msg.payload?.headers?.find(
-        (h: any) => h.name === "Date"
-      );
-      const receivedDate = dateHeader
-        ? new Date(dateHeader.value)
-        : new Date();
-
-      // Extract text body from multipart/plainText
-      let textBody = "";
-      let snippet = msg.snippet || "";
-
-      if (msg.payload?.parts) {
-        const plainPart = msg.payload.parts.find(
-          (p: any) => p.mimeType === "text/plain"
-        );
-        if (plainPart && plainPart.body?.data) {
-          const decoder = new TextDecoder();
-          textBody = decoder.decode(
-            Uint8Array.from(atob(plainPart.body.data), (c) => c.charCodeAt(0))
-          );
-        }
-      }
-
-      // If no text body found, use snippet
-      if (!textBody.trim()) {
-        textBody = snippet;
-      }
-
-      // Gmail permalink link
-      const link = `https://mail.google.com/mail/u/0/#inbox/${id}`;
-
-      return {
-        id,
-        subject: subject.trim(),
-        sender: this._extractEmailAddress(fromHeader?.value || ""),
-        receivedDate: receivedDate,
-        textBody,
-        snippet,
-        link,
-      };
-    } catch (e) {
-      console.error("Failed to parse Gmail message:", e);
-      return null;
-    }
+      reason = ((await res.json()) as { error?: { message?: string } }).error?.message ?? "";
+    } catch { /* ignore */ }
+    if (res.status === 401 || /insufficient|invalid|expired|revoked/i.test(reason)) throw new GmailAuthError();
+    throw new Error(reason || "Gmail request was forbidden (is the Gmail API enabled?)");
   }
-
-  // Extract email address from "Name <email>" format
-  private _extractEmailAddress(input: string): string {
-    const match = input.match(/<([^>]+)>/) || [];
-    return match[1] || input || "";
-  }
-
-  // _refreshAccessToken helper
-  private async _refreshAccessToken(refreshToken: string): Promise<string> {
-    const postBody = new URLSearchParams({
-      client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID || "",
-      refresh_token: refreshToken,
-      grant_type: "refresh_token",
-    });
-
-    const response = await fetch(GOOGLE_OAUTH_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: postBody,
-    });
-
-    if (!response.ok) {
-      throw new Error(`Token refresh failed: ${response.status}`);
-    }
-
-    const tokenData = await response.json();
-    return tokenData.access_token;
-  }
-
-  // ============ Incremental Sync ============
-
-  // Perform incremental synchronization of Gmail emails
-  async syncEmails(
-    opt?: {
-      maxEmails?: number;
-      sinceDate?: Date;
-      labelFilters?: string[];
-    }
-  ): Promise<{
-    imported: number;
-    skippedDuplicates: number;
-    errors: number;
-    newSyncToken: string | null;
-  }> {
-    // Get credentials
-    const creds = await this.getCredentials();
-    if (!creds) throw new Error("No Gmail credentials connected");
-
-    // Refresh token if needed
-    const accessToken = Date.now() > creds.expires_at
-      ? await this._refreshAccessToken(creds.refresh_token)
-      : creds.access_token;
-
-    // Build query parameters
-    const maxEmails = opt?.maxEmails || 20;
-    const sinceDate = opt?.sinceDate
-      ? Math.floor(opt.sinceDate.getTime() / 1000)
-      : null;
-
-    // Build the API request
-    let url = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${maxEmails}`;
-
-    if (sinceDate) {
-      url += `&q=after:${sinceDate}`;
-    }
-
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-
-    if (response.status === 401) {
-      const newAccessToken = await this._refreshAccessToken(creds.refresh_token);
-      return this.syncEmails(opt);
-    }
-
-    if (!response.ok) {
-      throw new Error(`Gmail API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-
-    const messageIds: string[] = (data.messages || []).map(
-      (m: any) => m.id
-    );
-
-    // Get full details for each message
-    const emails: ParsedEmail[] = [];
-    let duplicates = 0;
-    let errors = 0;
-
-    for (const message of data.messages || []) {
-      const msgId = message.id;
-
-      // Check if already imported (duplicate prevention)
-      const existing = await this._isEmailImported(msgId);
-      if (existing) {
-        duplicates++;
-        continue;
-      }
-
-      // Fetch full message
-      const msgResponse = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgId}?format=full`,
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        }
-      );
-
-      if (!msgResponse.ok) {
-        errors++;
-        continue;
-      }
-
-      const msgData = await msgResponse.json();
-      const parsed = this._parseGmailMessage(msgData);
-
-      if (parsed) {
-        // Encrypt and store the email
-        try {
-          await this._storeEmail(parsed);
-          emails.push(parsed);
-        } catch (e) {
-          errors++;
-          console.error("Failed to store email:", e);
-        }
-      }
-    }
-
-    const syncToken = data.syncToken || null;
-
-    return {
-      imported: emails.length,
-      skippedDuplicates: duplicates,
-      errors,
-      newSyncToken: syncToken,
-    };
-  }
-
-  // Store an email in IndexedDB (encrypted)
-  async _storeEmail(email: ParsedEmail): Promise<void> {
-    if (!this.mdk || !this.db) throw new Error("Service not initialized");
-
-    // Prepare email data for encryption
-    const emailData = {
-      id: email.id,
-      subject: email.subject,
-      sender: email.sender,
-      receivedDate: email.receivedDate.getTime(),
-      textBody: email.textBody,
-      link: email.link,
-      snippet: email.snippet,
-    };
-
-    // Encrypt subject
-    const subjectEncoder = new TextEncoder();
-    const subjectPlaintext = subjectEncoder.encode(email.subject);
-    const { ciphertext: subjectCiphertext, tag: subjectTag, nonce: subjectNonce } =
-      await encryptPayloadWithSafety(this.mdk, subjectPlaintext, []);
-
-    // Encrypt sender
-    const senderEncoder = new TextEncoder();
-    const senderPlaintext = senderEncoder.encode(email.sender);
-    const { ciphertext: senderCiphertext, tag: senderTag, nonce: senderNonce } =
-      await encryptPayloadWithSafety(this.mdk, senderPlaintext, []);
-
-    // Encrypt body
-    const bodyEncoder = new TextEncoder();
-    const bodyPlaintext = bodyEncoder.encode(email.textBody);
-    const { ciphertext: bodyCiphertext, tag: bodyTag, nonce: bodyNonce } =
-      await encryptPayloadWithSafety(this.mdk, bodyPlaintext, []);
-
-    // Store as a record in IndexedDB using message ID as key for duplicate prevention
-    const recordId = `gmail-msg-${email.id}`;
-
-    // Note: The full StoredEmailRecord type requires the mdk, but we'll store
-    // a simplified version. In a full implementation, we'd use the full type.
-    await this.db!.transaction(["records"], "readwrite").objectStore("records").put(
-      {
-        id: recordId,
-        userKey: `gmail-msg-${email.id}`,
-        // Encrypted fields - simplified for this implementation
-        // In production, store the full ciphertext/tag/nonce structure
-        subjectCiphertext: subjectCiphertext,
-        subjectTag: subjectTag,
-        subjectNonce: subjectNonce,
-        senderCiphertext: senderCiphertext,
-        senderTag: senderTag,
-        senderNonce: senderNonce,
-        bodyCiphertext: bodyCiphertext,
-        bodyTag: bodyTag,
-        bodyNonce: bodyNonce,
-        receivedDate: email.receivedDate.getTime(),
-        isCompleted: false,
-        isDismissed: false,
-        createdAt: Date.now(),
-        lastTriggered: 0,
-      },
-      recordId
-    );
-  }
+  if (!res.ok) throw new Error(`Gmail API error ${res.status}`);
+  return (await res.json()) as T;
 }
 
-// Export a singleton instance for convenience
-export const gmailService = new GmailService();
-
-// Initialize on first access
-export async function ensureGmailInitialized(): Promise<IDBDatabase> {
-  return gmailService.init();
+export interface SyncOptions {
+  /** Gmail search syntax, e.g. "label:inbox is:unread from:boss" */
+  query?: string;
+  maxResults?: number;
+  onProgress?: (done: number, total: number) => void;
 }
 
-// Type exports
-export type { GmailOAuthCredentials, ParsedEmail };
+export interface SyncResult { fetched: number; skipped: number; total: number }
+
+/** Fetch new messages (skipping ones already stored) and save them encrypted. */
+export async function syncGmail(session: CryptoSession, opts: SyncOptions = {}): Promise<SyncResult> {
+  const tokens = await loadTokens(session);
+  if (!tokens) throw new GmailAuthError("Gmail is not connected.");
+  if (tokens.expiresAt - 30_000 <= Date.now()) throw new GmailAuthError();
+  const max = Math.min(Math.max(opts.maxResults ?? 25, 1), 100);
+  const params = new URLSearchParams({ maxResults: String(max) });
+  if (opts.query?.trim()) params.set("q", opts.query.trim());
+
+  const list = await gmailFetch<{ messages?: { id: string; threadId: string }[] }>(tokens.accessToken, `messages?${params}`);
+  const ids = list.messages ?? [];
+  let fetched = 0;
+  let skipped = 0;
+  opts.onProgress?.(0, ids.length);
+  for (let i = 0; i < ids.length; i++) {
+    const { id } = ids[i];
+    let existing: unknown = null;
+    try {
+      existing = await getItem(session, "email", emailItemId(id));
+    } catch { /* undecryptable: refetch and overwrite */ }
+    if (existing) {
+      skipped++;
+    } else {
+      const msg = await gmailFetch<GmailMessage>(tokens.accessToken, `messages/${encodeURIComponent(id)}?format=full`);
+      await putItem(session, "email", emailItemId(id), parseMessage(msg));
+      fetched++;
+    }
+    opts.onProgress?.(i + 1, ids.length);
+  }
+  return { fetched, skipped, total: ids.length };
+}

@@ -54,11 +54,28 @@ export async function updateSession(request: NextRequest) {
 
   // This will refresh session if expired - required for Server Components
   // and Auth refresh token rotation
+  let signedIn = false
   try {
-    await supabase.auth.getUser()
+    const { data } = await supabase.auth.getUser()
+    signedIn = !!data.user
   } catch {
     // Never fail the request because session refresh failed
+    return supabaseResponse
   }
+
+  // Protect the app: only signed-in users may open /notes; signed-in users skip /login.
+  const path = request.nextUrl.pathname
+  const redirectTo = (target: string) => {
+    const url = request.nextUrl.clone()
+    url.pathname = target
+    url.search = ''
+    const res = NextResponse.redirect(url)
+    // keep any refreshed auth cookies
+    supabaseResponse.cookies.getAll().forEach((c) => res.cookies.set(c))
+    return res
+  }
+  if (!signedIn && path.startsWith('/notes')) return redirectTo('/login')
+  if (signedIn && path === '/login') return redirectTo('/notes')
 
   return supabaseResponse
 }

@@ -1,324 +1,195 @@
-// Lightweight date/deadline recognition rules for note text
-// Never creates reminders automatically - only suggests for user confirmation
+// Lightweight date/deadline recognition for note text.
+// Never creates reminders automatically - only suggests, for user confirmation.
 
-// Patterns for recognizing dates in note text
-// Each pattern is a regex with a 'dueDate' capture group if it extracts a date
-
-type DatePattern = {
-  regex: RegExp;
-  // Extract a date string from the match groups
-  extractDate: (match: RegExpMatchArray) => string | null;
-  // Normalize the extracted date string to a standard format
-  normalizeDate: (dateStr: string) => Date | null;
-};
-
-// Common month names for normalization
-const MONTH_NAMES: Record<string, number> = {
-  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
-  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
-};
-
-// Parse relative date expressions like "today", "tomorrow", "next Monday", "in 3 days"
-function parseRelativeDate(expr: string): Date | null {
-  const lower = expr.toLowerCase().trim();
-
-  // "today"
-  if (lower === "today") return new Date();
-
-  // "tomorrow"
-  if (lower === "tomorrow") {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d;
-  }
-
-  // "in N days" or "within N days"
-  const inDaysMatch = lower.match(/^in\s+(\d+)\s+day/);
-  if (inDaysMatch) {
-    const d = new Date();
-    d.setDate(d.getDate() + parseInt(inDaysMatch[1]));
-    return d;
-  }
-
-  const inDaysMatch2 = lower.match(/^in\s+(\d+)\s+days/);
-  if (inDaysMatch2) {
-    const d = new Date();
-    d.setDate(d.getDate() + parseInt(inDaysMatch2[1]));
-    return d;
-  }
-
-  // "next [day of week]"
-  const nextDayMatch = lower.match(/^next\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/);
-  if (nextDayMatch) {
-    const dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-    const targetDay = dayNames.indexOf(nextDayMatch[1]);
-    if (targetDay >= 0) {
-      const d = new Date();
-      const currentDay = d.getDay();
-      let daysAhead = targetDay - currentDay;
-      if (daysAhead <= 0) daysAhead += 7; // next occurrence, not this one
-      d.setDate(d.getDate() + daysAhead);
-      // Set to noon to avoid DST issues with midnight
-      d.setHours(12, 0, 0, 0);
-      return d;
-    }
-  }
-
-  return null;
-}
-
-// Parse "MM/DD" or "M/D" format dates
-function parseMDDate(dateStr: string): Date | null {
-  const parts = dateStr.split("/");
-  if (parts.length !== 2) return null;
-
-  let month = parseInt(parts[0], 10);
-  let day = parseInt(parts[1], 10);
-
-  if (isNaN(month) || isNaN(day) || month < 1 || month > 12 || day < 1 || day > 31) return null;
-
-  const today = new Date();
-  const year = today.getFullYear();
-
-  // If the date has already passed this year, assume next year
-  const parsedDate = new Date(year, month - 1, day);
-  if (parsedDate <= today) {
-    parsedDate.setFullYear(year + 1);
-  }
-
-  return parsedDate;
-}
-
-// Parse "Month DD" format (e.g., "March 15", "Jan 31")
-function parseMonthDayDate(dateStr: string): Date | null {
-  const match = dateStr.match(/^([a-z]+)\s+(\d{1,2})$/i);
-  if (!match) return null;
-
-  const monthName = match[1].toLowerCase();
-  const day = parseInt(match[2], 10);
-
-  if (isNaN(day) || day < 1 || day > 31 || !(monthName in MONTH_NAMES)) return null;
-
-  const today = new Date();
-  const year = today.getFullYear();
-  const month = MONTH_NAMES[monthName];
-
-  const parsedDate = new Date(year, month, day);
-  // If the date has already passed this year, assume next year
-  if (parsedDate <= today) {
-    parsedDate.setFullYear(year + 1);
-  }
-
-  return parsedDate;
-}
-
-// Parse "DD Month" format (e.g., "15 March", "31 Jan")
-function parseDayMonthDate(dateStr: string): Date | null {
-  const match = dateStr.match(/^(\d{1,2})\s+([a-z]+)$/i);
-  if (!match) return null;
-
-  const day = parseInt(match[1], 10);
-  const monthName = match[2].toLowerCase();
-
-  if (isNaN(day) || day < 1 || day > 31 || !(monthName in MONTH_NAMES)) return null;
-
-  const today = new Date();
-  const year = today.getFullYear();
-  const month = MONTH_NAMES[monthName];
-
-  const parsedDate = new Date(year, month, day);
-  // If the date has already passed this year, assume next year
-  if (parsedDate <= today) {
-    parsedDate.setFullYear(year + 1);
-  }
-
-  return parsedDate;
-}
-
-// Parse ISO date format "YYYY-MM-DD" or "YYYY/MM/DD"
-function parseISODate(dateStr: string): Date | null {
-  const match = dateStr.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
-  if (!match) return null;
-
-  const year = parseInt(match[1], 10);
-  const month = parseInt(match[2], 10) - 1;
-  const day = parseInt(match[3], 10);
-
-  if (isNaN(year) || isNaN(month) || isNaN(day)) return null;
-
-  const parsedDate = new Date(year, month, day);
-  if (isNaN(parsedDate.getTime())) return null;
-
-  return parsedDate;
-}
-
-// Parse "D [month] [year]" or "[month] [year]" formats
-function parseDMonthYearDate(dateStr: string): Date | null {
-  const lower = dateStr.toLowerCase();
-  // "March 2024", "jan 2025"
-  const match = lower.match(/^([a-z]+)\s+(\d{4})$/);
-  if (match) {
-    const monthName = match[1];
-    const year = parseInt(match[2], 10);
-    if (!(monthName in MONTH_NAMES)) return null;
-    const month = MONTH_NAMES[monthName];
-    const parsedDate = new Date(year, month, 1);
-    if (isNaN(parsedDate.getTime())) return null;
-    return parsedDate;
-  }
-
-  // "15 March 2024", "31 jan 2025"
-  const match2 = lower.match(/^(\d{1,2})\s+([a-z]+)\s+(\d{4})$/);
-  if (match2) {
-    const day = parseInt(match2[1], 10);
-    const monthName = match2[2];
-    const year = parseInt(match2[3], 10);
-    if (!(monthName in MONTH_NAMES)) return null;
-    if (day < 1 || day > 31) return null;
-    const month = MONTH_NAMES[monthName];
-    const parsedDate = new Date(year, month, day);
-    if (isNaN(parsedDate.getTime())) return null;
-    return parsedDate;
-  }
-
-  return null;
-}
-
-// Parse a natural language date string like "March 15", "Jan 2024", "next Monday", "in 3 days"
-function parseNaturalDate(dateStr: string): Date | null {
-  const trimmed = dateStr.trim();
-
-  // Try relative expressions first
-  const relative = parseRelativeDate(trimmed);
-  if (relative) return relative;
-
-  // Try MD format (M/D or MM/DD)
-  const mdResult = parseMDDate(trimmed);
-  if (mdResult) return mdResult;
-
-  // Try Month DD format
-  const monthDayResult = parseMonthDayDate(trimmed);
-  if (monthDayResult) return monthDayResult;
-
-  // Try DD Month format
-  const dayMonthResult = parseDayMonthDate(trimmed);
-  if (dayMonthResult) return dayMonthResult;
-
-  // Try ISO YYYY-MM-DD
-  const isoResult = parseISODate(trimmed);
-  if (isoResult) return isoResult;
-
-  // Try D Month YYYY
-  const dmyResult = parseDMonthYearDate(trimmed);
-  if (dmyResult) return dmyResult;
-
-  return null;
-}
-
-// Main function: scan note text for date patterns and return suggestions
-// The title extracted will be the text before/after the date pattern
-export function scanForReminderSuggestions(noteTitle: string, noteContent: string): Array<{
+export interface ReminderSuggestion {
   title: string;
   dueDate: Date;
-  snippet: string; // The part of text that triggered the suggestion
-}> {
-  const suggestions: Array<{
-    title: string;
-    dueDate: Date;
-    snippet: string;
-  }> = [];
-
-  const text = `${noteTitle} ${noteContent}`.trim();
-  if (!text) return suggestions;
-
-  // Combined text for pattern matching
-  const lowerText = text.toLowerCase();
-
-  // Pattern 1: "due [date]" or "by [date]"
-  // Match "due" or "by" followed by a date expression
-  const duePattern = /(?:due|by)\s+([^\.,;!\?]{3,50})/gi;
-  let match: RegExpExecArray | null;
-
-  while ((match = duePattern.exec(text)) !== null) {
-    const dateStr = match[1].trim();
-    const dueDate = parseNaturalDate(dateStr);
-    if (dueDate) {
-      // Extract the reminder title - text before the "due/by" phrase
-      const beforeMatch = text.substring(0, match.index).trim();
-      const title = beforeMatch ? beforeMatch : "Reminder";
-      suggestions.push({
-        title,
-        dueDate,
-        snippet: `due ${dateStr}`,
-      });
-    }
-  }
-
-  // Pattern 2: "remind me on [date]" or "remind me about [date]"
-  const remindPattern = /remind me (on|about)\s+([^\.,;!\?]{3,50})/gi;
-  while ((match = remindPattern.exec(text)) !== null) {
-    const dateStr = match[2].trim();
-    const dueDate = parseNaturalDate(dateStr);
-    if (dueDate) {
-      // Extract the reminder title - text before "remind me"
-      const beforeMatch = text.substring(0, match.index).trim();
-      const title = beforeMatch ? beforeMatch : "Reminder";
-      suggestions.push({
-        title,
-        dueDate,
-        snippet: `remind me on ${dateStr}`,
-      });
-    }
-  }
-
-  // Pattern 3: "deadline [date]" or "deadline: [date]"
-  const deadlinePattern = /deadline[:\s]+([^\.,;!\?]{3,50})/gi;
-  while ((match = deadlinePattern.exec(text)) !== null) {
-    const dateStr = match[1].trim();
-    const dueDate = parseNaturalDate(dateStr);
-    if (dueDate) {
-      const beforeMatch = text.substring(0, match.index).trim();
-      const title = beforeMatch ? beforeMatch : "Reminder";
-      suggestions.push({
-        title,
-        dueDate,
-        snippet: `deadline ${dateStr}`,
-      });
-    }
-  }
-
-  // Pattern 4: ISO date format alone (e.g., "2024-01-15" by itself)
-  const isoDatePattern = /\b\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}\b/g;
-  const isoMatches = text.match(isoDatePattern) || [];
-  for (const isoStr of isoMatches) {
-    const dueDate = parseISODate(isoStr);
-    if (dueDate) {
-      // Get some context around the date
-      const idx = text.indexOf(isoStr);
-      const start = Math.max(0, idx - 20);
-      const end = Math.min(text.length, idx + isoStr.length + 20);
-      const snippet = text.substring(start, end);
-      suggestions.push({
-        title: "Reminder",
-        dueDate,
-        snippet,
-      });
-    }
-  }
-
-  // Deduplicate suggestions by rounding dueDate to same minute and matching title
-  const seen = new Set<string>();
-  const unique: typeof suggestions = [];
-  for (const s of suggestions) {
-    const key = `${s.title.toLowerCase()}::${s.dueDate.getTime()}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(s);
-    }
-  }
-
-  return unique;
+  /** The part of the text that triggered the suggestion */
+  snippet: string;
 }
 
-// Export for use in components
-export type { DatePattern }
+const MONTHS = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
+const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+const DEFAULT_HOUR = 9;
+
+function monthIndex(name: string): number {
+  const n = name.toLowerCase().replace(/\.$/, "");
+  if (n.length < 3) return -1;
+  if (n === "sept") return 8;
+  return MONTHS.findIndex((m) => m === n || (n.length === 3 && m.startsWith(n)));
+}
+
+function dayIndex(name: string): number {
+  const n = name.toLowerCase();
+  if (n.length < 3) return -1;
+  return DAYS.findIndex((d) => d === n || (n.length === 3 && d.startsWith(n)));
+}
+
+/** Build a valid local date or null (rejects e.g. Feb 31). */
+function makeDate(y: number, m: number, d: number, h = DEFAULT_HOUR, min = 0): Date | null {
+  const date = new Date(y, m, d, h, min, 0, 0);
+  if (date.getFullYear() !== y || date.getMonth() !== m || date.getDate() !== d) return null;
+  return date;
+}
+
+/** Next occurrence of month/day at or after today; rolls to next year if passed. */
+function upcomingMonthDay(m: number, d: number, now: Date): Date | null {
+  let date = makeDate(now.getFullYear(), m, d);
+  if (date && date.getTime() <= now.getTime()) date = makeDate(now.getFullYear() + 1, m, d);
+  return date;
+}
+
+/** Parse "5pm", "5:30 pm", "17:30" at the start of s. Returns [hour, minute, consumedLength]. */
+function parseTime(s: string): { h: number; min: number; len: number } | null {
+  const m = s.match(/^\s*(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] ? parseInt(m[2], 10) : 0;
+  const ap = m[3]?.toLowerCase();
+  if (!ap && !m[2] && !/^\s*at\s/i.test(s)) return null; // bare number is not a time
+  if (min > 59) return null;
+  if (ap) {
+    if (h < 1 || h > 12) return null;
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+  } else if (h > 23) return null;
+  return { h, min, len: m[0].length };
+}
+
+/**
+ * Parse a date expression at the START of `input`.
+ * Returns the date and how many characters were consumed, or null.
+ */
+function parseDateExpr(input: string, now: Date): { date: Date; len: number } | null {
+  const s = input.replace(/^\s+/, "");
+  const offset = input.length - s.length;
+  let isWeekday = false;
+  let m: RegExpMatchArray | null;
+  let base: Date | null = null;
+
+  if ((m = s.match(/^(?:on\s+|the\s+)?(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/i))) {
+    base = makeDate(+m[1], +m[2] - 1, +m[3]);
+  } else if ((m = s.match(/^(?:on\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/i))) {
+    const mo = +m[1] - 1, d = +m[2];
+    if (m[3]) {
+      const y = m[3].length === 2 ? 2000 + +m[3] : +m[3];
+      base = makeDate(y, mo, d);
+    } else base = upcomingMonthDay(mo, d, now);
+  } else if ((m = s.match(/^(?:on\s+)?([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/i)) && monthIndex(m[1]) >= 0) {
+    const mo = monthIndex(m[1]);
+    base = m[3] ? makeDate(+m[3], mo, +m[2]) : upcomingMonthDay(mo, +m[2], now);
+  } else if ((m = s.match(/^(?:on\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3,9})\.?(?:,?\s+(\d{4}))?\b/i)) && monthIndex(m[2]) >= 0) {
+    const mo = monthIndex(m[2]);
+    base = m[3] ? makeDate(+m[3], mo, +m[1]) : upcomingMonthDay(mo, +m[1], now);
+  } else if ((m = s.match(/^today\b/i))) {
+    base = makeDate(now.getFullYear(), now.getMonth(), now.getDate());
+  } else if ((m = s.match(/^tomorrow\b/i))) {
+    base = makeDate(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  } else if ((m = s.match(/^in\s+(\d+)\s+(day|week)s?\b/i))) {
+    const n = +m[1] * (m[2].toLowerCase() === "week" ? 7 : 1);
+    base = makeDate(now.getFullYear(), now.getMonth(), now.getDate() + n);
+  } else if ((m = s.match(/^next\s+week\b/i))) {
+    base = makeDate(now.getFullYear(), now.getMonth(), now.getDate() + 7);
+  } else if ((m = s.match(/^(next\s+|this\s+|on\s+)?([a-z]{3,9})\b/i)) && dayIndex(m[2]) >= 0) {
+    const target = dayIndex(m[2]);
+    let ahead = (target - now.getDay() + 7) % 7;
+    if ((m[1] || "").trim().toLowerCase() === "next" && ahead === 0) ahead = 7;
+    base = makeDate(now.getFullYear(), now.getMonth(), now.getDate() + ahead);
+    isWeekday = true;
+  } else {
+    return null;
+  }
+  if (!m || !base) return null;
+  let len = offset + m[0].length;
+
+  const t = parseTime(s.slice(m[0].length));
+  if (t) {
+    base.setHours(t.h, t.min, 0, 0);
+    len += t.len;
+  }
+  // A weekday whose time already passed today means the following week
+  if (isWeekday && base.getTime() <= now.getTime()) base.setDate(base.getDate() + 7);
+  return { date: base, len };
+}
+
+/** Public helper: parse a single date expression (whole string must start with a date). */
+export function parseNaturalDate(input: string, now: Date = new Date()): Date | null {
+  return parseDateExpr(input.trim(), now)?.date ?? null;
+}
+
+function contextTitle(text: string, index: number, fallback = "Reminder"): string {
+  // Use the sentence/line containing the match, minus the trigger phrase handled by caller.
+  const start = Math.max(text.lastIndexOf("\n", index - 1), text.lastIndexOf(". ", index - 1) + 1, -1) + 1;
+  const before = text.slice(start, index).replace(/[\s\-:,;*••]+$/g, "").replace(/^[\s\-*••]+/, "").trim();
+  return before.length > 0 ? before.slice(0, 80) : fallback;
+}
+
+const TRIGGERS: RegExp[] = [
+  /\b(?:due(?:\s+(?:on|by))?|deadline(?:\s+is)?|by|before|remind me(?:\s+(?:on|about|at))?|on)\b[:\s]+/gi,
+];
+
+/**
+ * Scan note text for date/deadline phrases. `now` is injectable for tests.
+ * Only future dates are suggested.
+ */
+export function scanForReminderSuggestions(
+  noteTitle: string,
+  noteContent: string,
+  now: Date = new Date()
+): ReminderSuggestion[] {
+  const text = `${noteTitle}\n${noteContent}`.trim();
+  if (!text) return [];
+  const out: ReminderSuggestion[] = [];
+
+  const consumed: Array<[number, number]> = [];
+  for (const re of TRIGGERS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const afterIdx = m.index + m[0].length;
+      const parsed = parseDateExpr(text.slice(afterIdx, afterIdx + 60), now);
+      if (!parsed || parsed.date.getTime() <= now.getTime()) continue;
+      const trigger = m[0].trim().toLowerCase();
+      const end = afterIdx + parsed.len;
+      consumed.push([m.index, end]);
+      out.push({
+        title: trigger.startsWith("remind") ? contextTitleAfter(text, end, m.index) : contextTitle(text, m.index),
+        dueDate: parsed.date,
+        snippet: text.slice(m.index, end).trim(),
+      });
+    }
+  }
+
+  // Standalone ISO dates not already covered
+  const iso = /\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = iso.exec(text)) !== null) {
+    if (consumed.some(([a, b]) => m!.index >= a && m!.index < b)) continue;
+    const d = makeDate(+m[1], +m[2] - 1, +m[3]);
+    if (!d || d.getTime() <= now.getTime()) continue;
+    out.push({
+      title: contextTitle(text, m.index),
+      dueDate: d,
+      snippet: text.slice(Math.max(0, m.index - 20), m.index + m[0].length + 20).trim(),
+    });
+  }
+
+  const seen = new Set<string>();
+  return out.filter((s) => {
+    const k = `${s.title.toLowerCase()}::${s.dueDate.getTime()}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+function contextTitleAfter(text: string, end: number, idx: number): string {
+  // "remind me on Friday to call Bob" -> "call Bob"
+  const rest = text.slice(end).match(/^\s*(?:to\s+)?([^\n.!?;]{3,80})/i);
+  if (rest) return rest[1].trim();
+  return contextTitle(text, idx);
+}

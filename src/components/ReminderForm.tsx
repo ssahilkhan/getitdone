@@ -1,203 +1,159 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
-import { useMasterPassword } from "@/hooks/use-master-password";
-import { indexedDBPersistence } from "@/lib/indexeddb-persistence";
+import { useEffect, useId, useMemo, useState } from "react";
 import { scanForReminderSuggestions } from "@/lib/reminder-rules";
-import { StoredReminder as StoredReminderType } from "@/lib/indexeddb-persistence";
+import { useReminders, type Reminder } from "@/hooks/use-reminders";
 
-interface ReminderFormProps {
-  noteId: string | null;
-  onClose: () => void;
-  onSave: (reminder: Partial<StoredReminderType>) => void;
+export interface ReminderFormProps {
+  /** Link the reminder to this note ("" / undefined = standalone) */
+  noteId?: string;
   noteTitle?: string;
   noteContent?: string;
-  suggestion?: { title: string; dueDate: Date };
+  /** Pass an existing reminder to edit it */
+  initial?: Reminder;
+  onClose: () => void;
+  /** Called after the reminder was encrypted and saved */
+  onSaved?: (reminder: Reminder) => void;
 }
 
-export function ReminderForm({ noteId, onClose, onSave, noteTitle, noteContent, suggestion }: ReminderFormProps) {
-  const [title, setTitle] = useState("");
-  const [date, setDate] = useState<Date | null>(null);
-  const [time, setTime] = useState<Date | null>(null);
-  const [showDatePicker, setShowDatePicker] = useState(false);
-  const [showSuggestions, setShowSuggestions] = useState(false);
-  const { isUnlocked } = useMasterPassword();
+const pad = (n: number) => String(n).padStart(2, "0");
+const toDateInput = (ms: number) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const toTimeInput = (ms: number) => {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 
-  // Apply suggestion from note text parsing after mount
+export function ReminderForm({ noteId, noteTitle, noteContent, initial, onClose, onSaved }: ReminderFormProps) {
+  const uid = useId();
+  const { create, update } = useReminders({ poll: false });
+  const defaultDue = initial?.dueDate ?? Date.now() + 60 * 60_000;
+  const [title, setTitle] = useState(initial?.title ?? noteTitle ?? "");
+  const [date, setDate] = useState(toDateInput(defaultDue));
+  const [time, setTime] = useState(toTimeInput(defaultDue));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const suggestions = useMemo(
+    () => (initial ? [] : scanForReminderSuggestions(noteTitle ?? "", noteContent ?? "")),
+    [initial, noteTitle, noteContent]
+  );
+
+  // Close on Escape
   useEffect(() => {
-    if (suggestion) {
-      setTitle(suggestion.title);
-      setDate(suggestion.dueDate ? new Date(suggestion.dueDate.getTime()) : null);
-      // Extract time portion from dueDate if no separate time was set
-      if (!time && suggestion.dueDate) {
-        const hour = suggestion.dueDate.getHours();
-        const minute = suggestion.dueDate.getMinutes();
-        if (hour !== 0 || minute !== 0) {
-          const dateEpoch = suggestion.dueDate.getTime() - hour * 60000 - minute * 60000;
-          setTime(new Date(dateEpoch));
-        }
-      }
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const applySuggestion = (s: (typeof suggestions)[number]) => {
+    setTitle(s.title);
+    setDate(toDateInput(s.dueDate.getTime()));
+    setTime(toTimeInput(s.dueDate.getTime()));
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const [y, m, d] = date.split("-").map(Number);
+    const [hh, mm] = time.split(":").map(Number);
+    const due = new Date(y, (m || 1) - 1, d || 1, hh || 0, mm || 0).getTime();
+    if (!title.trim()) return setError("Please enter a title.");
+    if (!date || Number.isNaN(due)) return setError("Please choose a valid date and time.");
+    setError(null);
+    setSaving(true);
+    try {
+      const saved = initial
+        ? await update(initial.id, { title, dueDate: due })
+        : await create({ title, dueDate: due, noteId });
+      onSaved?.(saved);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save reminder.");
+    } finally {
+      setSaving(false);
     }
-  }, [suggestion]);
+  };
 
-  // Scan note text for potential reminder dates after mount
-  useEffect(() => {
-    if (noteTitle || noteContent) {
-      const suggestions = scanForReminderSuggestions(noteTitle || "", noteContent || "");
-      if (suggestions.length > 0) {
-        setShowSuggestions(true);
-        // Use the first suggestion
-        const first = suggestions[0];
-        setTitle(first.title);
-        setDate(first.dueDate ? new Date(first.dueDate.getTime()) : null);
-        // Extract time portion from dueDate if no separate time was set
-        if (!time && first.dueDate) {
-          const hour = first.dueDate.getHours();
-          const minute = first.dueDate.getMinutes();
-          if (hour !== 0 || minute !== 0) {
-            const dateEpoch = first.dueDate.getTime() - hour * 60000 - minute * 60000;
-            setTime(new Date(dateEpoch));
-          }
-        }
-      }
-    }
-  }, [noteTitle, noteContent]);
-
-  // Calculate due date/time
-  const dueDate = date ? new Date(date.getTime() + (time ? time.getTime() : 0)) : null;
-
-  const handleDateChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setDate(e.target.valueAsDate);
-  }, []);
-
-  const handleTimeChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setTime(e.target.valueAsDate);
-  }, []);
-
-  const saveReminder = useCallback(() => {
-    if (!title.trim()) return;
-    if (!dueDate) return;
-
-    const reminder: Partial<StoredReminder> = {
-      id: crypto.randomUUID(),
-      noteId: noteId || "",
-      title: title.trim(),
-      dueDate: dueDate.getTime(),
-      isCompleted: false,
-      isDismissed: false,
-      createdAt: Date.now(),
-      lastTriggered: 0,
-    };
-
-    onSave(reminder);
-    onClose();
-  }, [title, dueDate, noteId, onClose, onSave]);
+  const input =
+    "w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500";
 
   return (
-    <div className="bg-white rounded-lg p-6 shadow-sm max-w-md mx-auto">
-      <h2 className="mb-4 text-xl font-bold text-gray-900">
-        {noteId ? "Add Reminder to Note" : "Create Standalone Reminder"}
-      </h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="presentation">
+      <form
+        onSubmit={submit}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={`${uid}-heading`}
+        className="w-full max-w-md space-y-4 rounded-lg bg-white p-6 shadow-xl"
+      >
+        <h2 id={`${uid}-heading`} className="text-lg font-semibold text-gray-900">
+          {initial ? "Edit reminder" : "New reminder"}
+        </h2>
 
-      <div className="space-y-4">
-        {/* Suggestion from note text */}
-        {showSuggestions && (
-          <div className="p-3 rounded-md bg-indigo-50 border border-indigo-200 mb-4">
-            <p className="text-sm text-indigo-700">
-              I detected a reminder in your note: <span className="font-medium">{title}</span> due on <span className="font-medium">{date ? date.toLocaleDateString() : "unknown"}</span>
-            </p>
-            <p className="text-xs text-indigo-500 mt-1">
-              Add reminder with these details, or edit them below.
-            </p>
+        {suggestions.length > 0 && (
+          <div className="rounded-md border border-indigo-200 bg-indigo-50 p-3" aria-label="Detected dates">
+            <p className="mb-2 text-xs font-medium text-indigo-800">Dates found in this note. Pick one to confirm:</p>
+            <ul className="space-y-1">
+              {suggestions.map((s, i) => (
+                <li key={i}>
+                  <button
+                    type="button"
+                    onClick={() => applySuggestion(s)}
+                    className="w-full rounded px-2 py-1 text-left text-sm text-indigo-900 hover:bg-indigo-100"
+                  >
+                    <span className="font-medium">{s.dueDate.toLocaleString()}</span>
+                    <span className="block truncate text-xs text-indigo-700">&ldquo;{s.snippet}&rdquo;</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
 
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Reminder Title
+          <label htmlFor={`${uid}-title`} className="mb-1 block text-sm font-medium text-gray-700">
+            Title
           </label>
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus-outline-none"
-            placeholder="Enter reminder title"
-            required
-          />
+          <input id={`${uid}-title`} className={input} value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
         </div>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Date
-          </label>
-          <div className="flex items-center gap-2">
-            <input
-              type="date"
-              value={date ? date.toISOString().split("T")[0] : ""}
-              onChange={handleDateChange}
-              className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus-outline-none"
-            />
-            <button
-              onClick={() => setShowDatePicker(true)}
-              className="px-3 py-1.5 text-sm font-medium text-indigo-600 hover:bg-indigo-100 rounded-md"
-            >
-              Select
-            </button>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor={`${uid}-date`} className="mb-1 block text-sm font-medium text-gray-700">
+              Due date
+            </label>
+            <input id={`${uid}-date`} type="date" className={input} value={date} onChange={(e) => setDate(e.target.value)} required />
           </div>
-          {showDatePicker && (
-            <div className="mt-2">
-              <button
-                onClick={() => setShowDatePicker(false)}
-                className="w-full px-3 py-1.5 text-sm text-gray-500 hover:text-indigo-600"
-              >
-                Cancel
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Time
-          </label>
-          <div className="flex items-center gap-2">
-            <input
-              type="time"
-              value={time ? time.toLocaleTimeString() : ""}
-              onChange={handleTimeChange}
-              className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus-outline-none"
-            />
-            <button
-              onClick={() => setShowDatePicker(false)}
-              className="px-3 py-1.5 text-sm font-medium text-indigo-600 hover:bg-indigo-100 rounded-md"
-            >
-              Set
-            </button>
+          <div>
+            <label htmlFor={`${uid}-time`} className="mb-1 block text-sm font-medium text-gray-700">
+              Time
+            </label>
+            <input id={`${uid}-time`} type="time" className={input} value={time} onChange={(e) => setTime(e.target.value)} required />
           </div>
         </div>
 
-        {!isUnlocked && (
-          <p className="text-sm text-gray-500">
-            Unlock master password to save reminders
+        {(initial?.noteId || noteId) && <p className="text-xs text-gray-500">Linked to the current note.</p>}
+        {error && (
+          <p role="alert" className="text-sm text-red-600">
+            {error}
           </p>
         )}
-      </div>
 
-      <div className="mt-6 flex gap-2">
-        <button
-          onClick={onClose}
-          className="flex-1 flex items-center justify-center rounded-md px-4 py-2 border border-gray-300 text-gray-600 font-medium text-sm hover:bg-gray-50 transition-colors"
-        >
-          Cancel
-        </button>
-        <button
-          onClick={saveReminder}
-          className="flex-1 flex items-center justify-center rounded-md px-4 py-2 border border-indigo-600 bg-indigo-600 text-white font-medium text-sm hover:bg-indigo-500 transition-colors"
-          disabled={!isUnlocked || !title.trim() || !dueDate}
-        >
-          {saveReminder ? "Save Reminder" : "Saving..."}
-        </button>
-      </div>
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="rounded-md px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {saving ? "Saving..." : initial ? "Save changes" : "Create reminder"}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

@@ -1,390 +1,379 @@
-"use client";
+// Encryption core for getitdone. Web Crypto API only — no custom algorithms.
+//
+// Key hierarchy
+//   master password --PBKDF2-SHA256--> MDK  (AES-GCM, wraps the DEK)
+//   recovery key    --HKDF-SHA256----> K_rec (AES-GCM, wraps the same DEK)
+//   DEK: 256-bit random root key, shared by all of the user's devices.
+//        It is only ever stored wrapped (by MDK and by K_rec) in the "keyring".
+//   per-device record key = HKDF(DEK, info = "getitdone/record/v1/" + deviceId)
+//
+// AES-GCM nonce uniqueness
+//   Every device encrypts with its OWN subkey (derived from the DEK and its
+//   random 128-bit deviceId), so two devices never encrypt under the same
+//   (key, nonce) pair even if they happen to draw the same random nonce. That
+//   makes cross-device nonce reuse impossible by construction rather than by
+//   probability. Within one device key nonces are random 96-bit values, so
+//   concurrent writes and restarts need no shared counter; the collision
+//   probability is ~n^2 / 2^97 (about 2^-33 after 2^32 records, NIST's limit).
+//   Any device can decrypt any record because the record carries its `keyId`
+//   (the writing device's id) and the reader derives that subkey from the DEK.
+//
+// Every ciphertext is bound to a caller-supplied context string (AAD) such as
+// "note|<id>", so a ciphertext cannot be swapped between records undetected.
 
-import { useEffect, useState } from "react";
+export const KEYRING_VERSION = 1;
+export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 
-// ============================================
-// Nonce Uniqueness State (persisted in IndexedDB conceptually)
-// In this client-side-only implementation, we maintain state in memory
-// with persistence via localStorage for the demo.
-// In production, this would be in IndexedDB.
-// ============================================
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
-// Collision-tracking: store recent nonces to detect rare collisions
-const RECENT_NONCE_COUNT = 1000;
+// ---------- helpers ----------
 
-// In a real IndexedDB implementation, this would be persisted across restarts.
-// For this client-side-only implementation, we use localStorage with a key.
-const NONCE_STATE_KEY = "getitdone-nonce-state";
-
-function deserializeNonceState(
-  stored: string | null
-): { recentNonces: Uint8Array[]; encryptionCounter: number; keyVersion: number; lastCollisions: number } {
-  if (!stored) {
-    return { recentNonces: [], encryptionCounter: 0, keyVersion: 0, lastCollisions: 0 };
-  }
-  try {
-    const parsed = JSON.parse(stored);
-    // Convert byte arrays back from base64 strings
-    return {
-      recentNonces: parsed.recentNonces.map((n: any) => new Uint8Array(n)),
-      encryptionCounter: parsed.encryptionCounter,
-      keyVersion: parsed.keyVersion,
-      lastCollisions: parsed.lastCollisions,
-    };
-  } catch {
-    return { recentNonces: [], encryptionCounter: 0, keyVersion: 0, lastCollisions: 0 };
-  }
-}
-
-function serializeNonceState(
-  state: {
-    recentNonces: Uint8Array[];
-    encryptionCounter: number;
-    keyVersion: number;
-    lastCollisions: number;
-  }
-): string {
-  return JSON.stringify({
-    recentNonces: state.recentNonces.map((n) => n.slice().reduce((str, byte) => str + byte.toString(16).padStart(2, "0"), "")),
-    encryptionCounter: parsed.encryptionCounter,
-    keyVersion: parsed.keyVersion,
-    lastCollisions: parsed.lastCollisions,
-  });
-}
-
-// ============================================
-// Encryption Engine
-// ============================================
-
-export interface EncryptedPayload {
-  ciphertext: Uint8Array;
-  tag: Uint8Array; // 16-byte AES-GCM auth tag
-  nonce: Uint8Array; // 12-byte AES-GCM nonce
-}
-
-export interface DerivedKeys {
-  mdk: CryptoKey; // Master Derived Key from PBKDF2
-  kRecovery: CryptoKey; // Recovery key from HKDF
-  salt: Uint8Array; // 16-byte random salt, persisted
-  kdfIterations: number;
-  nonceState: {
-    recentNonces: Uint8Array[]; // Last N nonces for collision detection
-    encryptionCounter: number; // Total encryptions per key
-    keyVersion: number;
-    lastCollisions: number;
-  };
-}
-
-// Generate a fresh 12-byte AES-GCM nonce with collision safety
-function generateNonceWithSafety(
-  recentNonces: Uint8Array[]
-): { nonce: Uint8Array; collisionDetected: boolean } {
-  // Generate 12 random bytes
-  let nonce = crypto.getRandomValues(new Uint8Array(12));
-
-  // Check against recent nonces for collision (max 10 retries)
-  let collisionDetected = false;
-  let attempts = 0;
-
-  while (attempts < 10) {
-    const isCollision = recentNonces.some(
-      (stored) => stored.every((byte, i) => byte === nonce[i])
-    );
-
-    if (!isCollision) break;
-
-    collisionDetected = true;
-    attempts++;
-
-    // Generate a new nonce
-    nonce = crypto.getRandomValues(new Uint8Array(12));
-  }
-
-  // Update recent nonces cache (LRU: remove oldest, add newest)
-  // In production with IndexedDB, this would maintain a persistent LRU cache
-  // For this client-side implementation, we track in memory
-
-  return { nonce, collisionDetected };
-}
-
-// Increment the persistent encryption counter
-async function incrementEncryptionCounter(
-  currentCounter: number
-): Promise<number> {
-  // In production: transactional IndexedDB update
-  // For demo: localStorage with error handling
-  try {
-    const current = localStorage.getItem("getitdone-enc-counter");
-    const storedCounter = current ? parseInt(current, 10) : 0;
-    const newCounter = storedCounter + 1;
-
-    // Atomic-ish: write new counter
-    localStorage.setItem("getitdone-enc-counter", newCounter.toString());
-
-    return newCounter;
-  } catch {
-    return currentCounter;
+export class WrongPasswordError extends Error {
+  constructor() {
+    super("Incorrect master password or recovery key");
+    this.name = "WrongPasswordError";
   }
 }
 
-export async function initializeCryptoEngine(
-  masterPassword: string,
-  recoveryKeyBuffer: Uint8Array
-): Promise<DerivedKeys> {
-  // 1. Generate random 16-byte salt
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-
-  // 2. Derive MDK via PBKDF2
-  const mdk = await deriveMDK(masterPassword, salt, 100000);
-
-  // 3. Derive K_recovery via HKDF
-  const kRecovery = await deriveKRecovery(recoveryKeyBuffer, salt);
-
-  // 4. Initialize nonce state from persistence or fresh
-  const storedStateStr = localStorage.getItem(NONCE_STATE_KEY);
-  const nonceState = deserializeNonceState(storedStateStr);
-
-  return {
-    mdk,
-    kRecovery,
-    salt: new Uint8Array(salt),
-    kdfIterations: 100000,
-    nonceState,
-  };
+export class DecryptionError extends Error {
+  constructor(message = "Data could not be decrypted (wrong key or tampered)") {
+    super(message);
+    this.name = "DecryptionError";
+  }
 }
 
-export async function encryptPayloadWithSafety(
-  key: CryptoKey,
-  plaintext: BufferSource,
-  nonceState: { recentNonces: Uint8Array[]; encryptionCounter: number }
-): Promise<{ encryptedPayload: EncryptedPayload; newRecentNonces: Uint8Array[] }> {
-  // Step 1: Generate nonce with collision safety
-  const { nonce, collisionDetected } = generateNonceWithSafety(
-    nonceState.recentNonces
-  );
-
-  // Step 2: Record the nonce (add to recent nonces, maintain LRU)
-  // In production: IndexedDB LRU update; in demo: localStorage
-  const updatedRecentNonces = [...nonceState.recentNonces, nonce].slice(
-    -RECENT_NONCE_COUNT
-  );
-
-  // Update persistence
-  const newCounter = await incrementEncryptionCounter(nonceState.encryptionCounter);
-
-  // Update nonce state
-  const newNonceState = {
-    ...nonceState,
-    recentNonces: updatedRecentNonces,
-    encryptionCounter: newCounter,
-  };
-
-  // Step 3: encrypt with AES-GCM
-  const encryptResult = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
-    key,
-    plaintext
-  );
-
-  const tag = new Uint8Array(encryptResult.slice(encryptResult.byteLength - 16));
-  const ciphertext = new Uint8Array(encryptResult.slice(0, encryptResult.byteLength - 16));
-
-  return { encryptedPayload: { ciphertext, tag, nonce }, newRecentNonces: updatedRecentNonces };
+export function randomBytes(n: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(n));
+  crypto.getRandomValues(out);
+  return out;
 }
 
-export async function decryptPayloadWithSafety(
-  key: CryptoKey,
-  ciphertext: Uint8Array,
-  tag: Uint8Array,
-  nonce: Uint8Array
-): Promise<string> {
-  // Step 1: Verify nonce was previously seen (collision check conceptually)
-  // In production: check against IndexedDB recentNonces
-
-  // Step 2: Decrypt with AES-GCM
-  const decryptResult = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: nonce },
-    key,
-    ciphertext.concat(tag)
-  );
-
-  // Step 2: Convert to string (assuming UTF-8 plaintext)
-  const decoder = new TextDecoder();
-  return decoder.decode(decryptResult);
+export function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
 }
 
-// Helper: derive MDK via PBKDF2
+export function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
+  const s = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(s.length));
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(hex.length / 2));
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/** Generate a random 128-bit device / key id (hex). */
+export function generateDeviceId(): string {
+  return toHex(randomBytes(16));
+}
+
+/** Generate a fresh random 96-bit AES-GCM nonce. */
+export function generateNonce(): Uint8Array<ArrayBuffer> {
+  return randomBytes(12);
+}
+
+// ---------- recovery key ----------
+
+/** 256-bit recovery key shown once to the user, formatted as 8 groups of 8 hex chars. */
+export function generateRecoveryKey(): string {
+  const hex = toHex(randomBytes(32));
+  return hex.match(/.{8}/g)!.join("-");
+}
+
+export function parseRecoveryKey(text: string): Uint8Array<ArrayBuffer> {
+  const hex = text.replace(/[\s-]/g, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw new WrongPasswordError();
+  }
+  return fromHex(hex);
+}
+
+// ---------- key derivation ----------
+
 export async function deriveMDK(
   masterPassword: string,
   salt: Uint8Array,
-  iterations: number
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS
 ): Promise<CryptoKey> {
-  const importedKey = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(masterPassword),
-    "PBKDF2",
-    false,
-    ["deriveKeys"]
-  );
-
-  return await crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: salt, iterations, hash: "SHA-256" },
-    importedKey,
+  const base = await crypto.subtle.importKey("raw", enc.encode(masterPassword), "PBKDF2", false, [
+    "deriveKey",
+  ]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt as BufferSource, iterations, hash: "SHA-256" },
+    base,
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"]
   );
 }
 
-// Helper: derive K_recovery via HKDF
 export async function deriveKRecovery(
-  recoveryKeyBuffer: Uint8Array,
+  recoveryKeyBytes: Uint8Array,
   salt: Uint8Array
 ): Promise<CryptoKey> {
-  const importedKey = await crypto.subtle.importKey(
-    "raw",
-    recoveryKeyBuffer,
-    "HKDF",
-    false,
-    ["deriveKeys"]
-  );
-
-  return await crypto.subtle.deriveKey(
+  const base = await crypto.subtle.importKey("raw", recoveryKeyBytes as BufferSource, "HKDF", false, [
+    "deriveKey",
+  ]);
+  return crypto.subtle.deriveKey(
     {
       name: "HKDF",
       hash: "SHA-256",
-      salt: salt,
-      info: new TextEncoder().encode("getitdone-recovery-v1"),
+      salt: salt as BufferSource,
+      info: enc.encode("getitdone/recovery/v1"),
     },
-    importedKey,
+    base,
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"]
   );
 }
 
-// Generate a fresh 256-bit Data Encryption Key (DEK)
-export async function generateDEK(): Promise<CryptoKey> {
-  const dekBytes = crypto.getRandomValues(new Uint8Array(32)); // 256-bit
-  return crypto.subtle.importKey(
-    "raw",
-    dekBytes,
-    "AES-GCM",
-    false,
-    ["encrypt", "decrypt"]
-  );
+// ---------- low-level AES-GCM (nonce + ciphertext||tag) ----------
+
+export interface Sealed {
+  /** base64 12-byte nonce */
+  n: string;
+  /** base64 ciphertext with the 16-byte GCM tag appended */
+  c: string;
 }
 
-// Wrap (encrypt) a DEK with a wrapping key (MDK or K_recovery).
-// Uses the same nonce-safety guarantees as payload encryption.
-export async function wrapDEKWithSafety(
-  DEK: CryptoKey,
-  wrappingKey: CryptoKey,
-  recentNonces: Uint8Array[]
-): Promise<{
-  nonce: Uint8Array;
-  tag: Uint8Array;
-  ciphertext: Uint8Array;
-  version: number;
-}> {
-  // Generate nonce with collision safety
-  const { nonce, newRecentNonces } = generateSecureNonce(recentNonces);
-
-  // Encrypt the DEK with the wrapping key
-  const encryptResult = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
-    wrappingKey,
-    await crypto.subtle.exportKey("raw", DEK)
+async function seal(key: CryptoKey, plaintext: Uint8Array, aad: string): Promise<Sealed> {
+  const nonce = generateNonce();
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(aad) },
+    key,
+    plaintext as BufferSource
   );
-
-  const tag = new Uint8Array(encryptResult.slice(encryptResult.byteLength - 16));
-  const ciphertext = new Uint8Array(encryptResult.slice(0, encryptResult.byteLength - 16));
-
-  // Version tracks the encryption counter at the time of wrapping
-  const version = loadEncryptionCounter();
-
-  return { nonce, tag, ciphertext, version };
+  return { n: toBase64(nonce), c: toBase64(new Uint8Array(ct)) };
 }
 
-// Unwrap (decrypt) a previously wrapped DEK.
-// Uses crypto.subtle.decrypt() (not encrypt — this was a bug class).
-export async function unwrapDEKWithSafety(
-  wrapped: {
-    nonce: Uint8Array;
-    tag: Uint8Array;
-    ciphertext: Uint8Array;
-    version: number;
-  },
-  wrappingKey: CryptoKey
-): Promise<CryptoKey> {
-  // FIXED: Use crypto.subtle.decrypt() per security requirement
-  const result = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: wrapped.nonce },
-    wrappingKey,
-    wrapped.ciphertext.concat(wrapped.tag)
-  );
-
-  return crypto.subtle.importKey(
-    "raw",
-    new Uint8Array(result),
-    "AES-GCM",
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
-// Generate a 96-bit (12-byte) random AES-GCM nonce with collision detection
-export function generateSecureNonce(
-  recentNonces: Uint8Array[]
-): { nonce: Uint8Array; collisionDetected: boolean; newRecentNonces: Uint8Array[] } {
-  // Generate 12 random bytes
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-
-  // Check against recent nonces for collision
-  let collisionDetected = false;
-  const newRecentNonces = [...recentNonces];
-
-  // If nonce already in recent list, mark collision and retry conceptually
-  // (In practice, with 12-byte nonces and max 2^32 encryptions, collision probability
-  // is astronomically low: P ≈ n² / 2^97. For n = 100,000, P ≈ 10^10 / 1.6 × 10^29 ≈ 6 × 10^-20.)
-  const collision = recentNonces.some(
-    (stored) => stored.every((byte, i) => byte === nonce[i])
-  );
-
-  if (collision) {
-    collisionDetected = true;
-    // In production: retry with new nonce; here we just flag it
-    newRecentNonces.push(nonce);
-  } else {
-    newRecentNonces.push(nonce);
-  }
-
-  // Keep only the most recent N nonces (LRU)
-  const finalRecentNonces = newRecentNonces.slice(-RECENT_NONCE_COUNT);
-
-  return { nonce, collisionDetected, newRecentNonces };
-}
-
-// Increment the persistent encryption counter (across browser restarts)
-export function persistEncryptionCounter(
-  currentCounter: number
-): number {
-  // In a full IndexedDB implementation, this would be a transactional write.
-  // For the client-side-only demo, we use localStorage with error handling.
+async function open(key: CryptoKey, sealed: Sealed, aad: string): Promise<Uint8Array> {
   try {
-    localStorage.setItem("getitdone-enc-counter", currentCounter.toString());
-    return currentCounter + 1;
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromBase64(sealed.n), additionalData: enc.encode(aad) },
+      key,
+      fromBase64(sealed.c)
+    );
+    return new Uint8Array(pt);
   } catch {
-    return currentCounter + 1; // proceed even if storage fails
+    throw new DecryptionError();
   }
 }
 
-// Return the current persistent counter, or 0 if not set
-export function loadEncryptionCounter(): number {
-  try {
-    const stored = localStorage.getItem("getitdone-enc-counter");
-    return stored ? parseInt(stored, 10) : 0;
-  } catch {
-    return 0;
+// ---------- keyring (wrapped DEK) ----------
+
+export interface Keyring {
+  v: number;
+  iterations: number;
+  /** base64 PBKDF2 salt for the master password */
+  salt: string;
+  /** base64 HKDF salt for the recovery key */
+  recoverySalt: string;
+  /** DEK wrapped by the MDK */
+  wrapPassword: Sealed;
+  /** DEK wrapped by K_recovery */
+  wrapRecovery: Sealed;
+  updatedAt: number;
+}
+
+const AAD_WRAP_PW = "keyring|password|v1";
+const AAD_WRAP_REC = "keyring|recovery|v1";
+
+async function importDEK(raw: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", raw as BufferSource, "HKDF", false, ["deriveKey"]);
+}
+
+async function buildKeyring(
+  dekRaw: Uint8Array,
+  masterPassword: string,
+  recoveryBytes: Uint8Array,
+  iterations: number
+): Promise<Keyring> {
+  const salt = randomBytes(16);
+  const recoverySalt = randomBytes(16);
+  const mdk = await deriveMDK(masterPassword, salt, iterations);
+  const kRec = await deriveKRecovery(recoveryBytes, recoverySalt);
+  return {
+    v: KEYRING_VERSION,
+    iterations,
+    salt: toBase64(salt),
+    recoverySalt: toBase64(recoverySalt),
+    wrapPassword: await seal(mdk, dekRaw, AAD_WRAP_PW),
+    wrapRecovery: await seal(kRec, dekRaw, AAD_WRAP_REC),
+    updatedAt: Date.now(),
+  };
+}
+
+export interface CryptoSession {
+  readonly deviceId: string;
+  /** Encrypt a JSON-serialisable value; `context` is authenticated but not stored. */
+  encryptJSON(value: unknown, context: string): Promise<EncryptedBlob>;
+  decryptJSON<T = unknown>(blob: EncryptedBlob, context: string): Promise<T>;
+}
+
+export interface EncryptedBlob extends Sealed {
+  /** id of the device whose subkey encrypted this blob */
+  k: string;
+}
+
+const RECORD_INFO = "getitdone/record/v1/";
+
+class Session implements CryptoSession {
+  private subkeys = new Map<string, Promise<CryptoKey>>();
+  constructor(private dek: CryptoKey, readonly deviceId: string) {}
+
+  private subkey(keyId: string): Promise<CryptoKey> {
+    let p = this.subkeys.get(keyId);
+    if (!p) {
+      p = crypto.subtle.deriveKey(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: new Uint8Array(32) as BufferSource,
+          info: enc.encode(RECORD_INFO + keyId),
+        },
+        this.dek,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+      this.subkeys.set(keyId, p);
+    }
+    return p;
+  }
+
+  async encryptJSON(value: unknown, context: string): Promise<EncryptedBlob> {
+    const key = await this.subkey(this.deviceId);
+    const sealed = await seal(key, enc.encode(JSON.stringify(value)), context);
+    return { ...sealed, k: this.deviceId };
+  }
+
+  async decryptJSON<T = unknown>(blob: EncryptedBlob, context: string): Promise<T> {
+    const key = await this.subkey(blob.k);
+    const pt = await open(key, blob, context);
+    return JSON.parse(dec.decode(pt)) as T;
   }
 }
+
+function newSession(dek: CryptoKey, deviceId: string): CryptoSession {
+  return new Session(dek, deviceId);
+}
+
+/** First-time setup: creates a DEK + keyring. Returns the recovery key to show ONCE. */
+export async function createKeyring(
+  masterPassword: string,
+  deviceId: string,
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS
+): Promise<{ keyring: Keyring; recoveryKey: string; session: CryptoSession }> {
+  const dekRaw = randomBytes(32);
+  const recoveryKey = generateRecoveryKey();
+  try {
+    const keyring = await buildKeyring(dekRaw, masterPassword, parseRecoveryKey(recoveryKey), iterations);
+    return { keyring, recoveryKey, session: newSession(await importDEK(dekRaw), deviceId) };
+  } finally {
+    dekRaw.fill(0);
+  }
+}
+
+/** Unlock with the master password. Throws WrongPasswordError if it is wrong. */
+export async function unlockKeyring(
+  keyring: Keyring,
+  masterPassword: string,
+  deviceId: string
+): Promise<CryptoSession> {
+  const mdk = await deriveMDK(masterPassword, fromBase64(keyring.salt), keyring.iterations);
+  let raw: Uint8Array;
+  try {
+    raw = await open(mdk, keyring.wrapPassword, AAD_WRAP_PW);
+  } catch {
+    throw new WrongPasswordError();
+  }
+  try {
+    return newSession(await importDEK(raw), deviceId);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** Unlock with the recovery key and set a new master password. */
+export async function recoverKeyring(
+  keyring: Keyring,
+  recoveryKey: string,
+  newMasterPassword: string,
+  deviceId: string
+): Promise<{ keyring: Keyring; session: CryptoSession }> {
+  const recoveryBytes = parseRecoveryKey(recoveryKey);
+  const kRec = await deriveKRecovery(recoveryBytes, fromBase64(keyring.recoverySalt));
+  let raw: Uint8Array;
+  try {
+    raw = await open(kRec, keyring.wrapRecovery, AAD_WRAP_REC);
+  } catch {
+    throw new WrongPasswordError();
+  }
+  try {
+    // Same recovery key stays valid: keep its salt and wrapped copy, replace the password side.
+    const salt = randomBytes(16);
+    const mdk = await deriveMDK(newMasterPassword, salt, keyring.iterations);
+    const next: Keyring = {
+      ...keyring,
+      salt: toBase64(salt),
+      wrapPassword: await seal(mdk, raw, AAD_WRAP_PW),
+      updatedAt: Date.now(),
+    };
+    return { keyring: next, session: newSession(await importDEK(raw), deviceId) };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** Change the master password (requires the current one). */
+export async function changeMasterPassword(
+  keyring: Keyring,
+  currentPassword: string,
+  newPassword: string
+): Promise<Keyring> {
+  const mdk = await deriveMDK(currentPassword, fromBase64(keyring.salt), keyring.iterations);
+  let raw: Uint8Array;
+  try {
+    raw = await open(mdk, keyring.wrapPassword, AAD_WRAP_PW);
+  } catch {
+    throw new WrongPasswordError();
+  }
+  try {
+    const salt = randomBytes(16);
+    const next = await deriveMDK(newPassword, salt, keyring.iterations);
+    return {
+      ...keyring,
+      salt: toBase64(salt),
+      wrapPassword: await seal(next, raw, AAD_WRAP_PW),
+      updatedAt: Date.now(),
+    };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export function isKeyring(value: unknown): value is Keyring {
+  const k = value as Keyring;
+  return !!k && k.v === KEYRING_VERSION && !!k.salt && !!k.wrapPassword && !!k.wrapRecovery;
+}
+
+// Exposed for tests only.
+export const __internal = { bytesEqual };
