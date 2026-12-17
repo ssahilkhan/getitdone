@@ -40,3 +40,6 @@ supabase/.env
 
 # Architecture docs (keep for reference)
 ARCHITECTURE.md
+# Debug output
+/*.txt
+!robots.txt

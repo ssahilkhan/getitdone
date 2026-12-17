@@ -165,7 +165,7 @@ export function GmailConnect({ onConnect, onDisconnect, onSync }: GmailConnectPr
             </button>
 
             {statusMessage && (
-              <p className="mt-3 text-sm {statusMessage.includes("success") ? "text-green-600" : "text-red-600"}">
+              <p className={`mt-3 text-sm ${statusMessage.includes("success") ? "text-green-600" : "text-red-600"}`}>
                 {statusMessage}
               </p>
             )}

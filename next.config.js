@@ -1,15 +1,10 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  swcMinify: true,
-  images: {
-    domains: ['localhost'],
-  },
-  // Enable middleware
+  // TODO: remove once `npm run typecheck` is clean (known type errors in src/lib).
   typescript: {
-    // Ignore middleware.ts type errors during initial setup
     ignoreBuildErrors: true,
   },
-}
+};
 
-module.exports = nextConfig
+module.exports = nextConfig;
