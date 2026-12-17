@@ -2,12 +2,12 @@
 
 import { useState, useEffect } from "react";
 import { supabase } from "@/lib/supabase-client";
-import { useNavigate } from "react-router-dom";
+import { useRouter } from "next/navigation";
 
 export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const navigate = useNavigate();
+  const router = useRouter();
 
   const signInWithGoogle = async () => {
     setLoading(true);
@@ -48,7 +48,7 @@ export default function LoginPage() {
 
     if (data.session) {
       // User is already signed in, redirect to dashboard
-      navigate("/");
+      router.push("/notes");
     }
   };
 
